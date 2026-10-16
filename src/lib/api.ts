@@ -1,0 +1,82 @@
+import { invoke } from "@tauri-apps/api/core";
+import type {
+  AppConfig,
+  AsrInfo,
+  AudioDeviceList,
+  ImportOutcome,
+  MeetingDetail,
+  MeetingSummary,
+  RecordingOptions,
+  RecordingOutcome,
+  RecordingSnapshot,
+  Transcript,
+} from "./types";
+
+/** 读取配置。 */
+export const getConfig = () => invoke<AppConfig>("get_config");
+
+/** 保存配置（注意参数名 appConfig 对应 Rust 的 app_config）。 */
+export const saveConfig = (appConfig: AppConfig) =>
+  invoke<void>("save_config", { appConfig });
+
+/** 当前 ASR 运行信息（设置页自检用）。 */
+export const asrInfo = () => invoke<AsrInfo>("asr_info");
+
+/** 内置的会议纪要提示词（设置页「恢复默认」用）。 */
+export const summaryPromptDefault = () =>
+  invoke<string>("summary_prompt_default");
+
+/** 转写一场会议（读目录里清单记录的音频，转写完落盘并入库）。 */
+export const transcribeMeeting = (directory: string) =>
+  invoke<Transcript>("transcribe_meeting", { directory });
+
+/** 导入一个外部音频：建会议目录、拷贝音频、转写、入库。 */
+export const importAudio = (audioPath: string) =>
+  invoke<ImportOutcome>("import_audio", { audioPath });
+
+/** 生成会议纪要（调设置里配的 OpenAI 兼容端点），返回 Markdown。 */
+export const generateSummary = (directory: string) =>
+  invoke<string>("generate_summary", { directory });
+
+/** 列出可选的麦克风与扬声器设备。 */
+export const listAudioDevices = () =>
+  invoke<AudioDeviceList>("list_audio_devices");
+
+/** 开始录音（新建会议目录）。设备选择由界面传入。 */
+export const startRecording = (options: RecordingOptions) =>
+  invoke<void>("start_recording", { options });
+
+/** 停止录音并落盘，返回本次产物路径。 */
+export const stopRecording = () => invoke<RecordingOutcome>("stop_recording");
+
+export const pauseRecording = () => invoke<void>("pause_recording");
+
+export const resumeRecording = () => invoke<void>("resume_recording");
+
+/** 当前录音状态（切页/重挂载后重新对齐用）。 */
+export const recordingState = () =>
+  invoke<RecordingSnapshot>("recording_state");
+
+/** 会议列表，时间倒序；query 非空时按标题 + 正文过滤。 */
+export const listMeetings = (query?: string) =>
+  invoke<MeetingSummary[]>("list_meetings", { query: query ?? null });
+
+/** 一场会议的详情。 */
+export const getMeeting = (directory: string) =>
+  invoke<MeetingDetail>("get_meeting", { directory });
+
+/** 改会议标题。 */
+export const renameMeeting = (directory: string, title: string) =>
+  invoke<void>("rename_meeting", { directory, title });
+
+/** 把一场会议导成 Markdown 写到 target（路径由保存对话框给出）。 */
+export const exportMeeting = (directory: string, target: string) =>
+  invoke<void>("export_meeting", { directory, target });
+
+/** 删除整场会议（目录 + 索引）。 */
+export const deleteMeeting = (directory: string) =>
+  invoke<void>("delete_meeting", { directory });
+
+/** 在资源管理器里定位会议目录。 */
+export const revealMeetingFolder = (directory: string) =>
+  invoke<void>("reveal_meeting_folder", { directory });

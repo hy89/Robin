@@ -1,0 +1,566 @@
+import { useCallback, useEffect, useState } from "react";
+import { listen } from "@tauri-apps/api/event";
+import { confirm, save } from "@tauri-apps/plugin-dialog";
+import {
+  deleteMeeting,
+  exportMeeting,
+  generateSummary,
+  getMeeting,
+  renameMeeting,
+  revealMeetingFolder,
+  transcribeMeeting,
+} from "../lib/api";
+import { describeBackend, totalSecs } from "../lib/asr";
+import { formatDateTime, formatDuration, formatSeconds } from "../lib/format";
+import type { MeetingDetail } from "../lib/types";
+import TranscriptSegments from "./TranscriptSegments";
+
+interface Props {
+  /** 会议目录，同时是这场会议的标识。 */
+  directory: string;
+  /** 删除完成（或目录已不存在）后回到录音页。 */
+  onClosed: () => void;
+  /** 改了标题，外层需要刷新侧栏。 */
+  onRenamed: () => void;
+}
+
+type Tab = "transcript" | "summary";
+type Busy = "" | "rename" | "delete" | "transcribe" | "summary" | "export";
+
+/** 标题里 Windows 不允许的字符换成空格，避免保存对话框里出现非法默认名。 */
+function safeFileName(title: string): string {
+  const cleaned = title
+    .replace(/[<>:"/\\|?*\u0000-\u001f]/g, " ")
+    .replace(/\s+/g, " ")
+    .trim()
+    .replace(/[. ]+$/, "");
+  return cleaned || "会议";
+}
+
+export default function MeetingDetailView({
+  directory,
+  onClosed,
+  onRenamed,
+}: Props) {
+  const [detail, setDetail] = useState<MeetingDetail | null>(null);
+  const [error, setError] = useState("");
+  const [tab, setTab] = useState<Tab>("transcript");
+  const [editing, setEditing] = useState(false);
+  const [draft, setDraft] = useState("");
+  const [busy, setBusy] = useState<Busy>("");
+  const [copied, setCopied] = useState(false);
+  // 长转写要分块跑大模型，后端每完成一块就报一次进度。
+  const [summaryProgress, setSummaryProgress] = useState<{
+    stage: string;
+    current: number;
+    total: number;
+  } | null>(null);
+
+  useEffect(() => {
+    const subscription = listen<{
+      stage: string;
+      current: number;
+      total: number;
+    }>("summary-progress", (event) => {
+      setSummaryProgress(event.payload);
+    });
+    return () => {
+      subscription.then((unlisten) => unlisten());
+    };
+  }, []);
+
+  const load = useCallback(async () => {
+    setError("");
+    try {
+      setDetail(await getMeeting(directory));
+    } catch (err) {
+      setDetail(null);
+      setError(String(err));
+    }
+  }, [directory]);
+
+  useEffect(() => {
+    setEditing(false);
+    setTab("transcript");
+    load();
+  }, [load]);
+
+  async function saveTitle() {
+    if (!detail) return;
+    const title = draft.trim();
+    if (!title || title === detail.title) {
+      setEditing(false);
+      return;
+    }
+    setBusy("rename");
+    try {
+      await renameMeeting(directory, title);
+      setDetail({ ...detail, title });
+      setEditing(false);
+      onRenamed();
+    } catch (err) {
+      setError(String(err));
+    } finally {
+      setBusy("");
+    }
+  }
+
+  async function reveal() {
+    try {
+      await revealMeetingFolder(directory);
+    } catch (err) {
+      setError(String(err));
+    }
+  }
+
+  async function remove() {
+    if (!detail) return;
+    const confirmed = await confirm(
+      `「${detail.title}」的录音、转写和纪要都会从磁盘上删掉，无法恢复。`,
+      {
+        title: "删除会议",
+        kind: "warning",
+        okLabel: "删除",
+        cancelLabel: "取消",
+      },
+    );
+    if (!confirmed) return;
+    setBusy("delete");
+    try {
+      await deleteMeeting(directory);
+      onClosed();
+    } catch (err) {
+      setError(String(err));
+      setBusy("");
+    }
+  }
+
+  async function retranscribe() {
+    setBusy("transcribe");
+    setError("");
+    try {
+      await transcribeMeeting(directory);
+      await load();
+    } catch (err) {
+      setError(String(err));
+    } finally {
+      setBusy("");
+    }
+  }
+
+  async function summarize() {
+    setBusy("summary");
+    setError("");
+    setSummaryProgress(null);
+    try {
+      await generateSummary(directory);
+      await load();
+    } catch (err) {
+      setError(String(err));
+    } finally {
+      setBusy("");
+      setSummaryProgress(null);
+    }
+  }
+
+  async function copyTranscript() {
+    if (!detail) return;
+    await navigator.clipboard.writeText(detail.transcript_text);
+    setCopied(true);
+    setTimeout(() => setCopied(false), 1500);
+  }
+
+  async function exportMarkdown() {
+    if (!detail) return;
+    const target = await save({
+      title: "导出会议记录",
+      defaultPath: `${safeFileName(detail.title)}.md`,
+      filters: [{ name: "Markdown", extensions: ["md"] }],
+    });
+    if (!target) return;
+    setBusy("export");
+    setError("");
+    try {
+      await exportMeeting(directory, target);
+    } catch (err) {
+      setError(String(err));
+    } finally {
+      setBusy("");
+    }
+  }
+
+  if (!detail) {
+    return (
+      <div className="flex h-full flex-col items-center justify-center gap-3 p-10 text-sm text-slate-400">
+        {error ? (
+          <>
+            <p className="selectable text-red-600">{error}</p>
+            <button
+              onClick={onClosed}
+              className="rounded-lg border border-slate-300 px-4 py-2 text-slate-600 transition-colors hover:bg-slate-50"
+            >
+              返回
+            </button>
+          </>
+        ) : (
+          "加载中…"
+        )}
+      </div>
+    );
+  }
+
+  // 转写和生成纪要都是「要等很久、又给不出百分比」的动作，必须在界面上说得足够显眼 ——
+  // 之前只在 tab 后面挂一行小字，用户会以为卡死了。这里给它一个盖住内容区的遮罩。
+  const running =
+    busy === "transcribe"
+      ? {
+          title: "正在转写",
+          detail:
+            "本地 FunASR 识别中，长录音可能要几分钟。可以切到别的页面，任务不会中断。",
+          percent: null as number | null,
+        }
+      : busy === "summary"
+        ? {
+            title: "正在生成会议纪要",
+            detail: summaryProgress
+              ? `${summaryProgress.stage}${
+                  summaryProgress.total > 1
+                    ? ` ${summaryProgress.current}/${summaryProgress.total}`
+                    : ""
+                } · 正在调用大模型`
+              : "正在调用大模型整理要点，请稍候",
+            percent:
+              summaryProgress && summaryProgress.total > 1
+                ? (summaryProgress.current / summaryProgress.total) * 100
+                : null,
+          }
+        : null;
+
+  // 删除 / 改名 / 导出都是秒级操作，不值得为它们盖一层遮罩。
+  const actionLabel =
+    busy === "delete"
+      ? "正在删除…"
+      : busy === "rename"
+        ? "正在保存…"
+        : busy === "export"
+          ? "正在导出…"
+          : "";
+
+  // 转写引擎与耗时：设置在「自动」时看不出跑在哪，这里给出这一场的真实结果。
+  const engineLine = detail.asr_backend
+    ? describeBackend(detail.asr_backend, detail.asr_device)
+    : "";
+  const elapsedParts: string[] = [];
+  if (detail.transcribe_secs != null) {
+    elapsedParts.push(`转写 ${formatSeconds(detail.transcribe_secs)}`);
+  }
+  if (detail.summary_secs != null) {
+    elapsedParts.push(`纪要 ${formatSeconds(detail.summary_secs)}`);
+  }
+  const elapsedTotal = totalSecs(detail.transcribe_secs, detail.summary_secs);
+  // 只有一项时「合计」等于它自己，写出来只是噪音。
+  if (elapsedParts.length > 1 && elapsedTotal != null) {
+    elapsedParts.push(`合计 ${formatSeconds(elapsedTotal)}`);
+  }
+
+  return (
+    <div className="flex h-full flex-col">
+      <div className="border-b border-slate-200 bg-white px-6 py-3">
+        <div className="flex items-start justify-between gap-4">
+          <div className="min-w-0 flex-1">
+            {editing ? (
+              <div className="flex items-center gap-2">
+                <input
+                  autoFocus
+                  value={draft}
+                  onChange={(event) => setDraft(event.target.value)}
+                  onKeyDown={(event) => {
+                    if (event.key === "Enter") saveTitle();
+                    if (event.key === "Escape") setEditing(false);
+                  }}
+                  className="min-w-0 flex-1 rounded-lg border border-slate-200 px-3 py-1.5 text-sm font-semibold outline-none focus:border-indigo-400"
+                />
+                <button
+                  onClick={saveTitle}
+                  disabled={busy === "rename"}
+                  className="shrink-0 rounded-lg bg-indigo-600 px-3 py-1.5 text-xs font-medium text-white transition-colors hover:bg-indigo-700 disabled:bg-slate-300"
+                >
+                  保存
+                </button>
+                <button
+                  onClick={() => setEditing(false)}
+                  className="shrink-0 rounded-lg border border-slate-200 px-3 py-1.5 text-xs text-slate-600 transition-colors hover:bg-slate-50"
+                >
+                  取消
+                </button>
+              </div>
+            ) : (
+              <button
+                onClick={() => {
+                  setDraft(detail.title);
+                  setEditing(true);
+                }}
+                title="点击改名"
+                className="group flex max-w-full items-center gap-2 text-left"
+              >
+                <h1 className="truncate text-sm font-semibold text-slate-800">
+                  {detail.title}
+                </h1>
+                <span
+                  title="改名"
+                  className="shrink-0 rounded-md border border-slate-200 p-1 text-slate-400 transition-colors group-hover:border-indigo-200 group-hover:bg-indigo-50 group-hover:text-indigo-600"
+                >
+                  <svg
+                    width="13"
+                    height="13"
+                    viewBox="0 0 24 24"
+                    fill="none"
+                    stroke="currentColor"
+                    strokeWidth="2"
+                    strokeLinecap="round"
+                    strokeLinejoin="round"
+                  >
+                    <path d="M12 20h9M16.5 3.5a2.1 2.1 0 0 1 3 3L7 19l-4 1 1-4Z" />
+                  </svg>
+                </span>
+              </button>
+            )}
+            <p className="mt-1 flex flex-wrap items-center gap-x-1.5 gap-y-1 text-xs text-slate-400">
+              <span
+                className={`rounded px-1 text-[10px] ${
+                  detail.source_audio
+                    ? "bg-sky-50 text-sky-600"
+                    : "bg-slate-100 text-slate-500"
+                }`}
+              >
+                {detail.source_audio ? "导入" : "录音"}
+              </span>
+              <span>{formatDateTime(detail.created_at)}</span>
+              <span className="text-slate-300">·</span>
+              <span>时长 {formatDuration(detail.duration_secs)}</span>
+              {elapsedParts.length > 0 && (
+                <>
+                  <span className="text-slate-300">·</span>
+                  <span>{elapsedParts.join(" · ")}</span>
+                </>
+              )}
+            </p>
+            {/* 设备名很长（`Vulkan · NVIDIA GeForce GTX 1060`），挤在 meta 行里
+                会被截成 `Vulkan · Intel(R` —— 单起一行，不截断。 */}
+            {engineLine && (
+              <p className="mt-1 text-xs text-slate-400">
+                引擎 <span className="text-slate-500">{engineLine}</span>
+              </p>
+            )}
+          </div>
+
+          <div className="flex shrink-0 gap-2">
+            <button
+              onClick={exportMarkdown}
+              disabled={busy === "export"}
+              title="导出成 Markdown 文件"
+              className="rounded-lg border border-slate-200 px-3 py-1.5 text-xs text-slate-600 transition-colors hover:bg-slate-50 disabled:opacity-50"
+            >
+              导出
+            </button>
+            <button
+              onClick={reveal}
+              className="rounded-lg border border-slate-200 px-3 py-1.5 text-xs text-slate-600 transition-colors hover:bg-slate-50"
+            >
+              打开文件夹
+            </button>
+            <button
+              onClick={remove}
+              disabled={busy === "delete"}
+              className="rounded-lg border border-red-200 px-3 py-1.5 text-xs text-red-600 transition-colors hover:bg-red-50 disabled:opacity-50"
+            >
+              删除
+            </button>
+          </div>
+        </div>
+
+        <div className="mt-3 flex items-center gap-1">
+          <TabButton active={tab === "transcript"} onClick={() => setTab("transcript")}>
+            转写文本
+          </TabButton>
+          <TabButton active={tab === "summary"} onClick={() => setTab("summary")}>
+            会议纪要
+          </TabButton>
+          {actionLabel && (
+            <span className="ml-2 text-xs text-slate-400">{actionLabel}</span>
+          )}
+
+          <div className="ml-auto flex gap-2">
+            {tab === "transcript" && detail.segments.length > 0 && (
+              <button
+                onClick={copyTranscript}
+                className="rounded-lg border border-slate-200 px-3 py-1.5 text-xs text-slate-600 transition-colors hover:bg-slate-50"
+              >
+                {copied ? "已复制" : "复制全文"}
+              </button>
+            )}
+            {tab === "transcript" ? (
+              <button
+                onClick={retranscribe}
+                disabled={busy === "transcribe"}
+                className="flex items-center gap-1.5 rounded-lg bg-indigo-600 px-3 py-1.5 text-xs font-medium text-white transition-colors hover:bg-indigo-700 disabled:cursor-not-allowed disabled:bg-slate-300"
+              >
+                {busy === "transcribe" && <Spinner />}
+                {busy === "transcribe" ? "转写中…" : "重新转写"}
+              </button>
+            ) : (
+              <button
+                onClick={summarize}
+                disabled={busy === "summary" || detail.segments.length === 0}
+                title={
+                  detail.segments.length === 0
+                    ? "先转写才能生成纪要"
+                    : undefined
+                }
+                className="flex items-center gap-1.5 rounded-lg bg-indigo-600 px-3 py-1.5 text-xs font-medium text-white transition-colors hover:bg-indigo-700 disabled:cursor-not-allowed disabled:bg-slate-300"
+              >
+                {busy === "summary" && <Spinner />}
+                {busy === "summary"
+                  ? "生成中…"
+                  : detail.summary_markdown.trim()
+                    ? "重新生成"
+                    : "生成纪要"}
+              </button>
+            )}
+          </div>
+        </div>
+      </div>
+
+      {error && (
+        <p className="selectable border-b border-red-100 bg-red-50 px-6 py-2 text-xs text-red-600">
+          {error}
+        </p>
+      )}
+
+      <div className="relative min-h-0 flex-1">
+        <div className="h-full overflow-y-auto p-6">
+          {tab === "transcript" ? (
+            detail.segments.length > 0 ? (
+              <TranscriptSegments segments={detail.segments} />
+            ) : (
+              <EmptyState
+                text="这场会议还没有转写结果"
+                actionLabel="重新转写"
+                onAction={retranscribe}
+                disabled={busy === "transcribe"}
+              />
+            )
+          ) : detail.summary_markdown.trim() ? (
+            <div className="mx-auto max-w-3xl">
+              <pre className="selectable whitespace-pre-wrap rounded-xl border border-slate-200 bg-white p-5 text-sm leading-relaxed text-slate-700">
+                {detail.summary_markdown}
+              </pre>
+            </div>
+          ) : (
+            <EmptyState
+              text="这场会议还没有生成纪要"
+              hint="会调用你在「设置」里配置的大模型端点，把转写整理成结论 / 待办 / 待确认"
+              actionLabel="生成纪要"
+              onAction={summarize}
+              disabled={busy === "summary" || detail.segments.length === 0}
+              disabledHint="先转写才能生成纪要"
+            />
+          )}
+        </div>
+
+        {/* 生成中：盖住内容区，说清楚「在做什么、还要多久」 */}
+        {running && (
+          <div className="absolute inset-0 z-10 flex items-center justify-center bg-white/70 backdrop-blur-[2px]">
+            <div className="flex w-80 flex-col items-center gap-4 rounded-2xl border border-indigo-100 bg-white px-8 py-7 shadow-xl">
+              <span className="h-10 w-10 animate-spin rounded-full border-[3px] border-indigo-200 border-t-indigo-600" />
+              <div className="text-center">
+                <p className="text-sm font-semibold text-slate-800">
+                  {running.title}
+                </p>
+                <p className="mt-1.5 text-xs leading-relaxed text-slate-500">
+                  {running.detail}
+                </p>
+              </div>
+              <div className="h-1.5 w-full overflow-hidden rounded-full bg-slate-100">
+                {running.percent != null ? (
+                  <div
+                    className="h-full rounded-full bg-indigo-500 transition-all duration-300"
+                    style={{
+                      width: `${Math.min(100, Math.max(4, running.percent))}%`,
+                    }}
+                  />
+                ) : (
+                  // 转写拿不到百分比，用一段来回跑的条表示「还在动」
+                  <div className="h-full w-1/3 animate-pulse rounded-full bg-indigo-400" />
+                )}
+              </div>
+            </div>
+          </div>
+        )}
+      </div>
+    </div>
+  );
+}
+
+/** 按钮里的小号转圈图标。 */
+function Spinner() {
+  return (
+    <span className="h-3 w-3 shrink-0 animate-spin rounded-full border-2 border-white/40 border-t-white" />
+  );
+}
+
+function TabButton({
+  active,
+  onClick,
+  children,
+}: {
+  active: boolean;
+  onClick: () => void;
+  children: React.ReactNode;
+}) {
+  return (
+    <button
+      onClick={onClick}
+      className={`rounded-lg px-3 py-1.5 text-xs transition-colors ${
+        active
+          ? "bg-indigo-50 font-medium text-indigo-600"
+          : "text-slate-500 hover:bg-slate-100"
+      }`}
+    >
+      {children}
+    </button>
+  );
+}
+
+function EmptyState({
+  text,
+  hint,
+  actionLabel,
+  onAction,
+  disabled,
+  disabledHint,
+}: {
+  text: string;
+  hint?: string;
+  actionLabel: string;
+  onAction: () => void;
+  disabled?: boolean;
+  disabledHint?: string;
+}) {
+  return (
+    <div className="flex flex-col items-center gap-3 rounded-xl border border-dashed border-slate-200 py-16 text-sm text-slate-400">
+      <p>{text}</p>
+      {hint && <p className="max-w-sm text-center text-xs">{hint}</p>}
+      <button
+        onClick={onAction}
+        disabled={disabled}
+        className="rounded-lg border border-slate-300 px-4 py-2 text-xs text-slate-600 transition-colors hover:bg-slate-50 disabled:cursor-not-allowed disabled:opacity-50"
+      >
+        {actionLabel}
+      </button>
+      {disabled && disabledHint && (
+        <p className="text-xs text-amber-500">{disabledHint}</p>
+      )}
+    </div>
+  );
+}

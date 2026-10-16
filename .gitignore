@@ -1,0 +1,36 @@
+# Logs
+logs
+*.log
+npm-debug.log*
+yarn-debug.log*
+yarn-error.log*
+pnpm-debug.log*
+lerna-debug.log*
+
+node_modules
+dist
+dist-ssr
+*.local
+
+# Editor directories and files
+.vscode/*
+!.vscode/extensions.json
+.idea
+.DS_Store
+*.suo
+*.ntvs*
+*.njsproj
+*.sln
+*.sw?
+
+# 打包产物（由 scripts/stage-asr.mjs 生成，勿提交）
+src-tauri/binaries/
+src-tauri/resources/
+src-tauri/target/
+
+# ASR 大文件（FunASR 引擎 exe / cuBLAS DLL / gguf 模型，共约 800 MB）：
+# stage-asr.mjs 从这里取，不入库。换机器时重新下载放到同样位置即可（见 README「打包安装包」）。
+vendor/
+
+# 本地测试音频
+testdata/

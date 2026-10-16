@@ -1,0 +1,591 @@
+//! 知更鸟 / Robin —— 本地会议记录与摘要（Tauri 后端入口）。
+
+pub mod asr;
+pub mod audio;
+pub mod config;
+pub mod history;
+pub mod mix;
+pub mod recorder;
+pub mod session;
+mod summary;
+
+use asr::AsrRunner;
+use chrono::Local;
+use recorder::{Recorder, RecorderState, RecordingOptions};
+use serde::Serialize;
+use session::SessionPaths;
+use std::path::{Path, PathBuf};
+use std::time::{Duration, Instant};
+use tauri::{AppHandle, Emitter, Manager, Runtime, State};
+use tauri_plugin_opener::OpenerExt;
+
+/// 界面需要的 ASR 运行信息。
+#[derive(Debug, Clone, Serialize)]
+pub struct AsrInfo {
+    pub backend_setting: String,
+    /// 主引擎路径（通用包里它是 CPU 构建）。
+    pub executable: String,
+    /// 是否存在任意一个可用的引擎文件。
+    pub executable_exists: bool,
+    /// 本安装包实际内置的引擎 slug（如 `["cpu", "vulkan"]`），供设置页展示。
+    pub available_backends: Vec<String>,
+    pub model: String,
+    pub model_exists: bool,
+}
+
+/// 一次录音的产物。
+#[derive(Debug, Clone, Serialize)]
+pub struct RecordingOutcome {
+    /// 录音文件完整路径。
+    pub recording: String,
+    /// 本次会议目录。
+    pub directory: String,
+    pub duration_secs: f64,
+}
+
+/// 导入外部音频的结果。
+#[derive(Debug, Clone, Serialize)]
+pub struct ImportOutcome {
+    /// 新建的会议目录。
+    pub directory: String,
+    pub transcript: asr::Transcript,
+}
+
+/// 读取配置。
+#[tauri::command]
+fn get_config() -> Result<config::AppConfig, String> {
+    config::load().map_err(|error| error.to_string())
+}
+
+/// 保存配置。
+///
+/// 存储目录变了就重建一次索引，否则侧栏还停留在旧目录的会议列表上。
+#[tauri::command(async)]
+fn save_config(app_config: config::AppConfig) -> Result<(), String> {
+    let previous = config::load().ok().map(|current| current.storage_dir);
+    config::save(&app_config).map_err(|error| error.to_string())?;
+    if previous.as_ref() != Some(&app_config.storage_dir) {
+        reconcile_history(&app_config.storage_dir);
+    }
+    Ok(())
+}
+
+/// 当前 ASR 运行信息（供设置页显示与自检）。
+#[tauri::command]
+fn asr_info() -> Result<AsrInfo, String> {
+    let app_config = config::load().map_err(|error| error.to_string())?;
+    let resource_dir = config::resource_dir();
+    // 主引擎缺失但附加引擎在时，转写仍能跑，所以按候选清单判断「有没有引擎」。
+    let candidates = asr::engine_candidates(&resource_dir, &app_config.asr_executable, |path| {
+        path.is_file()
+    });
+    Ok(AsrInfo {
+        backend_setting: app_config.asr_backend.clone(),
+        executable_exists: !candidates.is_empty(),
+        executable: app_config.asr_executable.display().to_string(),
+        available_backends: asr::packaged_backends(&resource_dir)
+            .iter()
+            .map(|backend| backend.slug().to_string())
+            .collect(),
+        model_exists: app_config.asr_model.is_file(),
+        model: app_config.asr_model.display().to_string(),
+    })
+}
+
+/// 内置的会议纪要提示词。设置页的「恢复默认」用它填回输入框。
+#[tauri::command]
+fn summary_prompt_default() -> String {
+    config::default_summary_prompt()
+}
+
+/// 开始录音。新建一个带时间戳的会议目录。
+///
+/// 设备选择由界面传入（界面同时会写回配置作为下次默认值）。
+/// 标 `async` 是为了放到工作线程：等设备就绪最多可能阻塞 10 秒，不能卡住界面。
+///
+/// 这里**不写清单**：清单是「这场会议已经录完」的标志，由 `stop_recording` 落笔。
+/// 启动失败或录音中途崩溃留下的目录没有清单，也就不会出现在历史里。
+#[tauri::command(async)]
+fn start_recording(recorder: State<'_, Recorder>, options: RecordingOptions) -> Result<(), String> {
+    let app_config = config::load().map_err(|error| error.to_string())?;
+    let session = SessionPaths::create(&app_config.storage_dir, Local::now())
+        .map_err(|error| error.to_string())?;
+    recorder
+        .start(session, options)
+        .map_err(|error| error.to_string())
+}
+
+/// 列出可选的麦克风与扬声器设备。
+#[tauri::command(async)]
+fn list_audio_devices() -> recorder::AudioDeviceList {
+    recorder::list_audio_devices()
+}
+
+/// 停止录音并落盘。
+///
+/// 标 `async` 是为了放到工作线程：同时录了系统声音时要在这里做离线混音，
+/// 长录音可能耗时数秒，不能卡住界面。
+#[tauri::command(async)]
+fn stop_recording(recorder: State<'_, Recorder>) -> Result<RecordingOutcome, String> {
+    let snapshot = recorder.snapshot();
+    let session = recorder.stop().map_err(|error| error.to_string())?;
+
+    // 音频真的落盘了才写清单 —— 清单就是「这场会议成立」的标志。
+    let created = history::folder_created_at(&session.directory);
+    let manifest = history::MeetingManifest {
+        title: history::folder_name(&session.directory),
+        created_at: history::timestamp_at(created),
+        created_ts: created.timestamp(),
+        updated_at: history::timestamp_at(Local::now()),
+        duration_secs: snapshot.duration_secs,
+        audio_file: Some("recording.wav".into()),
+        source_audio: None,
+        // 录音刚停，转写还没跑；这几项由 `persist_transcript` 填。
+        transcribe_secs: None,
+        summary_secs: None,
+        asr_backend: None,
+        asr_device: None,
+    };
+    if let Err(error) = history::write_manifest(&session.directory, &manifest) {
+        eprintln!("写入会议清单失败：{error}");
+    }
+    if let Err(error) = reindex(&session.directory) {
+        eprintln!("更新会议索引失败：{error}");
+    }
+
+    Ok(RecordingOutcome {
+        recording: session.recording.display().to_string(),
+        directory: session.directory.display().to_string(),
+        duration_secs: snapshot.duration_secs,
+    })
+}
+
+#[tauri::command]
+fn pause_recording(recorder: State<'_, Recorder>) -> Result<(), String> {
+    recorder.pause().map_err(|error| error.to_string())
+}
+
+#[tauri::command]
+fn resume_recording(recorder: State<'_, Recorder>) -> Result<(), String> {
+    recorder.resume().map_err(|error| error.to_string())
+}
+
+/// 录音状态快照。界面在挂载/切页后用它重新对齐状态。
+#[tauri::command]
+fn recording_state(recorder: State<'_, Recorder>) -> recorder::RecordingSnapshot {
+    recorder.snapshot()
+}
+
+/// 转写一场会议：读目录里清单记录的音频 → 转写 → 落盘 → 更新索引。
+#[tauri::command(async)]
+async fn transcribe_meeting<R: Runtime>(
+    app: AppHandle<R>,
+    directory: String,
+) -> Result<asr::Transcript, String> {
+    let dir = PathBuf::from(&directory);
+    let manifest = history::read_manifest(&dir)
+        .map_err(|error| format!("{error:#}"))?
+        .ok_or_else(|| format!("这场会议缺少 metadata.json：{directory}"))?;
+    let audio_name = manifest
+        .audio_file
+        .ok_or_else(|| format!("这场会议没有关联音频：{directory}"))?;
+    let audio = dir.join(audio_name);
+    if !audio.is_file() {
+        return Err(format!("音频文件不存在：{}", audio.display()));
+    }
+
+    let (transcript, run) = run_asr(&app, &audio).await?;
+    finish_transcription(&dir, &transcript, &run)?;
+    Ok(transcript)
+}
+
+/// 导入一个外部音频：建会议目录 → 拷贝音频 → 转写 → 落盘 → 更新索引。
+///
+/// 音频会被**拷进**会议目录，这样归档是自包含的：用户之后挪走原文件，
+/// 历史里的这场会议仍然能重转写、能打开文件夹、能算时长。
+///
+/// 落盘扩展名按**识别出的真实容器**来，不跟着用户给的扩展名走 ——
+/// 把 `.m4s` 改成 `.mp3` 这种，归档里留个撒谎的后缀没有意义。
+#[tauri::command(async)]
+async fn import_audio<R: Runtime>(
+    app: AppHandle<R>,
+    audio_path: String,
+) -> Result<ImportOutcome, String> {
+    let app_config = config::load().map_err(|error| format!("{error:#}"))?;
+    let source = PathBuf::from(&audio_path);
+    if !source.is_file() {
+        return Err(format!("音频文件不存在：{audio_path}"));
+    }
+
+    let stem = source
+        .file_stem()
+        .map(|value| value.to_string_lossy().to_string())
+        .unwrap_or_default();
+    let session = SessionPaths::create_named(
+        &app_config.storage_dir,
+        &history::sanitize_folder_name(&stem),
+    )
+    .map_err(|error| format!("{error:#}"))?;
+
+    let extension = audio::sniff(&source)
+        .extension()
+        .map(str::to_string)
+        .or_else(|| {
+            source
+                .extension()
+                .map(|value| value.to_string_lossy().to_string())
+        })
+        .unwrap_or_default();
+    let audio_name = if extension.is_empty() {
+        "source".to_string()
+    } else {
+        format!("source.{extension}")
+    };
+    let audio = session.directory.join(&audio_name);
+    std::fs::copy(&source, &audio).map_err(|error| format!("拷贝音频失败：{error}"))?;
+
+    let now = Local::now();
+    history::write_manifest(
+        &session.directory,
+        &history::MeetingManifest {
+            title: if stem.trim().is_empty() {
+                history::folder_name(&session.directory)
+            } else {
+                stem
+            },
+            created_at: history::timestamp_at(now),
+            created_ts: now.timestamp(),
+            updated_at: history::timestamp_at(now),
+            duration_secs: 0.0,
+            audio_file: Some(audio_name),
+            source_audio: Some(audio_path.clone()),
+            // 转写还没开始，这几项等 `persist_transcript` 落笔。
+            transcribe_secs: None,
+            summary_secs: None,
+            asr_backend: None,
+            asr_device: None,
+        },
+    )
+    .map_err(|error| format!("{error:#}"))?;
+
+    let (transcript, run) = run_asr(&app, &audio).await?;
+    finish_transcription(&session.directory, &transcript, &run)?;
+
+    Ok(ImportOutcome {
+        directory: session.directory.display().to_string(),
+        transcript,
+    })
+}
+
+/// 生成会议纪要：读转写正文 → 调大模型（map-reduce）→ 落盘 `summary.md` → 更新索引。
+///
+/// 标 `async` 是因为要 await 大模型请求；`SummaryClient` 内部用 tokio 任务做并发。
+#[tauri::command(async)]
+async fn generate_summary<R: Runtime>(
+    app: AppHandle<R>,
+    directory: String,
+) -> Result<String, String> {
+    let dir = PathBuf::from(&directory);
+    let detail = history::History::open_default()
+        .and_then(|db| db.get(&dir))
+        .map_err(|error| format!("{error:#}"))?;
+    let transcript = detail.transcript_text.trim().to_string();
+    if transcript.is_empty() {
+        return Err("这场会议还没有转写结果，先转写再生成纪要".into());
+    }
+
+    let app_config = config::load().map_err(|error| format!("{error:#}"))?;
+    if app_config.api_key.trim().is_empty() {
+        return Err("还没有配置大模型 API Key，请先到「设置」里填写".into());
+    }
+
+    let client = summary::SummaryClient::new(app_config);
+    let handle = app.clone();
+    // 只计大模型这一步的耗时 —— 读库、读配置都是毫秒级，混进来反而看不清。
+    let started = Instant::now();
+    let markdown = client
+        .generate_with_progress(&transcript, move |progress| {
+            let _ = handle.emit(
+                "summary-progress",
+                serde_json::json!({
+                    "stage": progress.stage.label(),
+                    "current": progress.current,
+                    "total": progress.total,
+                }),
+            );
+        })
+        .await
+        .map_err(|error| format!("{error:#}"))?;
+    let secs = started.elapsed().as_secs_f64();
+
+    history::write_summary(&dir, &markdown, Some(secs)).map_err(|error| format!("{error:#}"))?;
+    // 前端靠它把「转写 + 纪要」的总耗时拼出来（两者是先后跑的，所以是相加）。
+    let _ = app.emit("summary-finished", serde_json::json!({ "secs": secs }));
+    reindex(&dir)?;
+    Ok(markdown)
+}
+
+/// 会议列表，时间倒序；`query` 非空时按标题 + 转写正文过滤。
+#[tauri::command(async)]
+fn list_meetings(query: Option<String>) -> Result<Vec<history::MeetingSummary>, String> {
+    history::History::open_default()
+        .and_then(|db| db.list(query.as_deref()))
+        .map_err(|error| error.to_string())
+}
+
+/// 一场会议的详情（含结构化分段）。
+#[tauri::command(async)]
+fn get_meeting(directory: String) -> Result<history::MeetingDetail, String> {
+    history::History::open_default()
+        .and_then(|db| db.get(Path::new(&directory)))
+        .map_err(|error| error.to_string())
+}
+
+/// 改会议标题。
+#[tauri::command(async)]
+fn rename_meeting(directory: String, title: String) -> Result<(), String> {
+    history::History::open_default()
+        .and_then(|db| db.rename(Path::new(&directory), &title))
+        .map_err(|error| format!("{error:#}"))
+}
+
+/// 把一场会议导成 Markdown 写到 `target`（路径由界面用保存对话框拿到）。
+#[tauri::command(async)]
+fn export_meeting(directory: String, target: String) -> Result<(), String> {
+    let detail = history::History::open_default()
+        .and_then(|db| db.get(Path::new(&directory)))
+        .map_err(|error| format!("{error:#}"))?;
+    std::fs::write(&target, history::export_markdown(&detail))
+        .map_err(|error| format!("写入导出文件失败：{error}"))
+}
+
+/// 删除整场会议（目录 + 索引行）。路径护栏在 `history::History::remove` 里。
+#[tauri::command(async)]
+fn delete_meeting(directory: String) -> Result<(), String> {
+    let app_config = config::load().map_err(|error| error.to_string())?;
+    history::History::open_default()
+        .and_then(|db| db.remove(&app_config.storage_dir, Path::new(&directory)))
+        .map_err(|error| error.to_string())
+}
+
+/// 在资源管理器里定位会议目录。
+/// 走 Rust 侧调用而不是前端 `openPath`：ACL 只管 webview → 插件的 IPC，
+/// Rust 内部调用不受限，因此不必为任意路径开放 `opener:allow-open-path`。
+#[tauri::command(async)]
+fn reveal_meeting_folder<R: Runtime>(app: AppHandle<R>, directory: String) -> Result<(), String> {
+    let path = PathBuf::from(&directory);
+    if !path.is_dir() {
+        return Err(format!("会议目录不存在：{directory}"));
+    }
+    app.opener()
+        .reveal_item_in_dir(&path)
+        .map_err(|error| error.to_string())
+}
+
+/// 默认会议目录：**安装目录下的 `Meetings`**。
+///
+/// 放安装目录而不是 `%APPDATA%`，有两个理由：用户一眼能找到录音；安装包装在
+/// `...\Robin\` 下，路径天然是 ASCII —— 中文路径传给 FunASR 子进程时会被
+/// 按 ANSI 解码成乱码，模型就加载不上了。
+///
+/// 装到只读位置（比如手动改成 `C:\Program Files`）时创建会失败，这时退回应用
+/// 数据目录，免得第一次录音就因为权限问题直接报错。
+fn default_storage_dir(data_dir: &Path) -> PathBuf {
+    let installed = config::exe_dir().join("Meetings");
+    match std::fs::create_dir_all(&installed) {
+        Ok(()) => installed,
+        Err(error) => {
+            eprintln!(
+                "安装目录下无法创建 Meetings（{error}），改用应用数据目录：{}",
+                data_dir.display()
+            );
+            data_dir.join("Meetings")
+        }
+    }
+}
+
+/// 跑一次 ASR，并把开始/结束/失败事件广播给界面。
+///
+/// 音频先过一遍 `audio::prepare_for_asr`：FunASR 只认 wav/mp3/flac，
+/// MP4 / M4A 这类容器会在这里解成临时 WAV，函数返回时临时文件自动删掉。
+///
+/// 返回值里带上这次**实际**用的后端、设备名与耗时：设置里填的是 `auto`，
+/// 光看配置说不出跑在哪，界面要显示的就是这个真实结果。
+async fn run_asr<R: Runtime>(
+    app: &AppHandle<R>,
+    audio: &Path,
+) -> Result<(asr::Transcript, asr::RunInfo), String> {
+    let app_config = config::load().map_err(|error| format!("{error:#}"))?;
+    let runner = AsrRunner {
+        executable: app_config.asr_executable.clone(),
+        backend: app_config.asr_backend.clone(),
+        model: app_config.asr_model.clone(),
+        vad: app_config.asr_vad.clone(),
+    };
+    let prepared = audio::prepare_for_asr(audio).map_err(|error| format!("{error:#}"))?;
+    let path = prepared.path.clone();
+    let _ = app.emit(
+        "asr-started",
+        serde_json::json!({ "path": path.display().to_string() }),
+    );
+
+    let result = tauri::async_runtime::spawn_blocking(move || runner.transcribe(&path))
+        .await
+        .map_err(|error| error.to_string())?
+        .map_err(|error| format!("{error:#}"));
+
+    match result {
+        Ok((transcript, run)) => {
+            let _ = app.emit(
+                "asr-finished",
+                serde_json::json!({
+                    "backend": run.backend.label(),
+                    "device": run.device,
+                    "secs": run.secs,
+                }),
+            );
+            Ok((transcript, run))
+        }
+        Err(message) => {
+            let _ = app.emit(
+                "asr-failed",
+                serde_json::json!({ "error": message.clone() }),
+            );
+            Err(message)
+        }
+    }
+}
+
+/// 转写成功后落盘并更新索引。顺序很重要：先写转写，再刷新清单，
+/// 这样索引看到 `updated_at` 变化时，磁盘上的转写已经是新的了。
+fn finish_transcription(
+    directory: &Path,
+    transcript: &asr::Transcript,
+    run: &asr::RunInfo,
+) -> Result<(), String> {
+    history::persist_transcript(directory, transcript, run).map_err(|error| format!("{error:#}"))?;
+    reindex(directory)
+}
+
+/// 把单个目录同步进索引。
+fn reindex(directory: &Path) -> Result<(), String> {
+    history::History::open_default()
+        .and_then(|db| db.index_directory(directory))
+        .map_err(|error| format!("{error:#}"))
+}
+
+/// 全量重建索引（启动时、以及存储目录变更后）。
+fn reconcile_history(storage_dir: &Path) {
+    match history::History::open_default() {
+        Ok(db) => {
+            if let Err(error) = db.reconcile(storage_dir) {
+                eprintln!("重建会议索引失败：{error}");
+            }
+        }
+        Err(error) => eprintln!("打开会议历史数据库失败：{error}"),
+    }
+}
+
+/// 每 100ms 汇报一次录音电平与时长；状态变化时额外广播一次。
+///
+/// 用轮询而不是在采集回调里发事件：采集回调必须保持实时，不能做序列化与 IPC。
+fn spawn_recording_reporter(app: &AppHandle) {
+    let handle = app.clone();
+    std::thread::Builder::new()
+        .name("robin-recording-reporter".into())
+        .spawn(move || {
+            let mut last_state = RecorderState::Idle;
+            loop {
+                std::thread::sleep(Duration::from_millis(100));
+                let snapshot = handle.state::<Recorder>().snapshot();
+
+                if snapshot.state != last_state {
+                    last_state = snapshot.state;
+                    let _ = handle.emit(
+                        "recording-state",
+                        serde_json::json!({ "state": snapshot.state }),
+                    );
+                }
+
+                if snapshot.state != RecorderState::Idle {
+                    let _ = handle.emit(
+                        "recording-progress",
+                        serde_json::json!({
+                            "mic_rms": snapshot.mic_rms,
+                            "mic_peak": snapshot.mic_peak,
+                            "system_rms": snapshot.system_rms,
+                            "system_peak": snapshot.system_peak,
+                            "capturing_system": snapshot.capturing_system,
+                            "duration_secs": snapshot.duration_secs,
+                            "paused": snapshot.state == RecorderState::Paused,
+                        }),
+                    );
+                }
+            }
+        })
+        .expect("启动录音状态上报线程失败");
+}
+
+/// 启动时在后台建立一次会议索引，别拖慢开窗。
+fn spawn_initial_index() {
+    std::thread::Builder::new()
+        .name("robin-history-index".into())
+        .spawn(|| match config::load() {
+            Ok(app_config) => reconcile_history(&app_config.storage_dir),
+            Err(error) => eprintln!("读取配置失败，跳过建立会议索引：{error}"),
+        })
+        .expect("启动会议索引线程失败");
+}
+
+#[cfg_attr(mobile, tauri::mobile_entry_point)]
+pub fn run() {
+    tauri::Builder::default()
+        .plugin(tauri_plugin_opener::init())
+        .plugin(tauri_plugin_dialog::init())
+        .manage(Recorder::new())
+        .setup(|app| {
+            let handle = app.handle();
+
+            // 资源目录：打包后是安装目录（Windows）/ Contents/Resources（macOS）。
+            if let Ok(resource_dir) = handle.path().resource_dir() {
+                config::set_resource_dir(resource_dir);
+            }
+            // 配置文件路径。
+            if let Ok(config_dir) = handle.path().app_config_dir() {
+                config::set_config_path(config_dir.join("config.json"));
+            }
+            // 默认会议存储目录 + 会议历史索引库。
+            if let Ok(data_dir) = handle.path().app_data_dir() {
+                config::set_default_storage_dir(default_storage_dir(&data_dir));
+                history::set_db_path(data_dir.join("history.db"));
+            }
+
+            spawn_recording_reporter(handle);
+            spawn_initial_index();
+
+            Ok(())
+        })
+        .invoke_handler(tauri::generate_handler![
+            get_config,
+            save_config,
+            asr_info,
+            summary_prompt_default,
+            list_audio_devices,
+            start_recording,
+            stop_recording,
+            pause_recording,
+            resume_recording,
+            recording_state,
+            transcribe_meeting,
+            import_audio,
+            generate_summary,
+            list_meetings,
+            get_meeting,
+            rename_meeting,
+            export_meeting,
+            delete_meeting,
+            reveal_meeting_folder,
+        ])
+        .run(tauri::generate_context!())
+        .expect("error while running tauri application");
+}

@@ -1,0 +1,40 @@
+{
+  "name": "robin",
+  "private": true,
+  "version": "0.1.0",
+  "type": "module",
+  "scripts": {
+    "dev": "vite",
+    "build": "tsc && vite build",
+    "preview": "vite preview",
+    "tauri": "tauri",
+    "stage:cpu": "node scripts/stage-asr.mjs cpu",
+    "stage:vulkan": "node scripts/stage-asr.mjs vulkan",
+    "stage:cuda": "node scripts/stage-asr.mjs cuda",
+    "stage:universal": "node scripts/stage-asr.mjs universal",
+    "build:exe": "npm run build && cargo build --release --manifest-path src-tauri/Cargo.toml --features custom-protocol",
+    "dev:cpu": "npm run stage:cpu && tauri dev",
+    "dev:universal": "npm run stage:universal && tauri dev --config src-tauri/tauri.universal.conf.json",
+    "build:cpu": "npm run stage:cpu && tauri build",
+    "build:vulkan": "npm run stage:vulkan && tauri build --config src-tauri/tauri.vulkan.conf.json",
+    "build:cuda": "npm run stage:cuda && tauri build --config src-tauri/tauri.cuda.conf.json",
+    "build:universal": "npm run stage:universal && tauri build --config src-tauri/tauri.universal.conf.json"
+  },
+  "dependencies": {
+    "@tailwindcss/vite": "^4.3.3",
+    "@tauri-apps/api": "^2",
+    "@tauri-apps/plugin-dialog": "^2.8.2",
+    "@tauri-apps/plugin-opener": "^2",
+    "react": "^19.1.0",
+    "react-dom": "^19.1.0",
+    "tailwindcss": "^4.3.3"
+  },
+  "devDependencies": {
+    "@tauri-apps/cli": "^2",
+    "@types/react": "^19.1.8",
+    "@types/react-dom": "^19.1.6",
+    "@vitejs/plugin-react": "^6.0.2",
+    "typescript": "~6.0.3",
+    "vite": "^8.0.16"
+  }
+}

@@ -1,0 +1,268 @@
+//! 应用配置：单个 JSON 文件，字段少而精。
+//!
+//! 资源路径（models / funasr exe）与配置路径在启动时由 Tauri 注入；
+//! 未注入时回退到可执行文件所在目录，便于单元测试与 CLI 运行。
+
+use anyhow::Result;
+use serde::{Deserialize, Serialize};
+use std::sync::OnceLock;
+use std::{fs, path::PathBuf};
+
+/// 随包分发的资源目录（models / funasr exe 所在处），启动时注入。
+static RESOURCE_DIR: OnceLock<PathBuf> = OnceLock::new();
+/// 配置文件完整路径，启动时注入。
+static CONFIG_PATH: OnceLock<PathBuf> = OnceLock::new();
+/// 默认会议存储目录，启动时注入。
+static DEFAULT_STORAGE_DIR: OnceLock<PathBuf> = OnceLock::new();
+
+pub fn set_resource_dir(dir: PathBuf) {
+    let _ = RESOURCE_DIR.set(dir);
+}
+
+pub fn set_config_path(path: PathBuf) {
+    let _ = CONFIG_PATH.set(path);
+}
+
+pub fn set_default_storage_dir(dir: PathBuf) {
+    let _ = DEFAULT_STORAGE_DIR.set(dir);
+}
+
+pub fn resource_dir() -> PathBuf {
+    RESOURCE_DIR.get().cloned().unwrap_or_else(exe_dir)
+}
+
+/// 可执行文件所在目录，也就是**安装目录**（未注入资源目录时的回退）。
+///
+/// 默认会议目录挂在它下面（见 `Default::default`），所以它必须是 ASCII ——
+/// 安装包把程序装到 `...\Robin\`，装出来的路径才不会带中文。
+pub fn exe_dir() -> PathBuf {
+    std::env::current_exe()
+        .ok()
+        .and_then(|path| path.parent().map(PathBuf::from))
+        .or_else(|| std::env::current_dir().ok())
+        .unwrap_or_else(|| PathBuf::from("."))
+}
+
+#[derive(Debug, Clone, Serialize, Deserialize, PartialEq, Eq)]
+pub enum Provider {
+    OpenAiCompatible,
+    Anthropic,
+}
+
+#[derive(Debug, Clone, Serialize, Deserialize)]
+pub struct AppConfig {
+    pub storage_dir: PathBuf,
+    /// FunASR 可执行文件（随安装包分发，每个变体只带一个）。
+    pub asr_executable: PathBuf,
+    /// ASR 后端：`auto`（自动探测）/ `cpu` / `vulkan` / `cuda`。
+    #[serde(default = "default_asr_backend")]
+    pub asr_backend: String,
+    pub asr_model: PathBuf,
+    pub asr_vad: PathBuf,
+    pub provider: Provider,
+    pub api_base_url: String,
+    pub api_key: String,
+    pub model_name: String,
+    /// 生成会议纪要用的提示词，用户可在设置里改。
+    ///
+    /// 转写正文由程序追加在它之后，所以里面不要写占位符。
+    /// 清空则退回内置默认（见 `summary::DEFAULT_SUMMARY_PROMPT`）。
+    #[serde(default = "default_summary_prompt")]
+    pub summary_prompt: String,
+    /// 转写完成后自动生成会议纪要。默认**关闭**：需要先配好大模型端点，
+    /// 新用户没配就直接报错会很难理解，所以让他们自己打开。
+    #[serde(default)]
+    pub generate_summary: bool,
+    /// 录音用的麦克风设备名；`None` 表示系统默认设备。
+    #[serde(default)]
+    pub mic_device: Option<String>,
+    /// 录制系统声音时使用的扬声器设备名；`None` 表示系统默认设备。
+    #[serde(default)]
+    pub system_device: Option<String>,
+    /// 是否同时录制系统声音。默认**打开**（开会时电脑里通常也在出声），可手动关掉。
+    #[serde(default = "default_capture_system")]
+    pub capture_system: bool,
+    /// 摘要分块提取时的并发请求数（默认 3）。
+    #[serde(default = "default_summary_concurrency")]
+    pub summary_concurrency: usize,
+    /// 相邻摘要请求之间的最小间隔（毫秒），用于遵守接口 RPM 限制（默认 300）。
+    #[serde(default = "default_summary_interval_ms")]
+    pub summary_interval_ms: u64,
+}
+
+pub fn default_summary_concurrency() -> usize {
+    3
+}
+
+pub fn default_summary_interval_ms() -> u64 {
+    300
+}
+
+pub fn default_asr_backend() -> String {
+    "auto".into()
+}
+
+pub fn default_capture_system() -> bool {
+    true
+}
+
+/// 会议纪要提示词的默认值。放在 `summary` 模块里（那是它的语义归属），
+/// 这里只是把它接成 serde 的默认值。模块间互相引用在同 crate 内是允许的。
+pub fn default_summary_prompt() -> String {
+    crate::summary::DEFAULT_SUMMARY_PROMPT.to_string()
+}
+
+impl Default for AppConfig {
+    fn default() -> Self {
+        let root = resource_dir();
+        Self {
+            // 默认会议目录 = 安装目录下的 `Meetings`（不是 `%APPDATA%`）：
+            // 用户能直接看到录音落在哪，路径也保持全 ASCII。
+            // 安装目录不可写（例如装到 Program Files）时由 `lib.rs` 启动逻辑换成应用数据目录。
+            storage_dir: DEFAULT_STORAGE_DIR
+                .get()
+                .cloned()
+                .unwrap_or_else(|| exe_dir().join("Meetings")),
+            asr_executable: root.join("llama-funasr-sensevoice.exe"),
+            asr_backend: default_asr_backend(),
+            asr_model: root.join("models/sensevoice-small-q8.gguf"),
+            asr_vad: root.join("models/fsmn-vad.gguf"),
+            provider: Provider::OpenAiCompatible,
+            api_base_url: "https://api.openai.com/v1".into(),
+            api_key: String::new(),
+            model_name: "gpt-4o-mini".into(),
+            summary_prompt: default_summary_prompt(),
+            generate_summary: false,
+            mic_device: None,
+            system_device: None,
+            capture_system: default_capture_system(),
+            summary_concurrency: default_summary_concurrency(),
+            summary_interval_ms: default_summary_interval_ms(),
+        }
+    }
+}
+
+pub fn config_path() -> Option<PathBuf> {
+    CONFIG_PATH.get().cloned()
+}
+
+pub fn load() -> Result<AppConfig> {
+    let Some(path) = config_path() else {
+        return Ok(AppConfig::default());
+    };
+    if !path.exists() {
+        return Ok(AppConfig::default());
+    }
+    let mut config: AppConfig = serde_json::from_str(&fs::read_to_string(path)?)?;
+    let defaults = AppConfig::default();
+    // 路径失效时自动修复为默认值。
+    if !config.asr_executable.is_file() {
+        config.asr_executable = defaults.asr_executable;
+    }
+    if !config.asr_model.is_file() {
+        config.asr_model = defaults.asr_model;
+    }
+    if !config.asr_vad.is_file() {
+        config.asr_vad = defaults.asr_vad;
+    }
+    Ok(config)
+}
+
+pub fn save(config: &AppConfig) -> Result<()> {
+    let Some(path) = config_path() else {
+        return Ok(());
+    };
+    if let Some(parent) = path.parent() {
+        fs::create_dir_all(parent)?;
+    }
+    fs::write(path, serde_json::to_string_pretty(config)?)?;
+    Ok(())
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn the_default_storage_dir_lives_under_the_install_dir() {
+        // 没人注入默认目录时，回退到「可执行文件所在目录 / Meetings」。
+        // 安装包把程序装进 `...\Robin\`，所以这条路径天然是 ASCII，
+        // 传给 FunASR 子进程时不会因为中文被转成乱码。
+        let config = AppConfig::default();
+        assert_eq!(
+            config.storage_dir.file_name().and_then(|name| name.to_str()),
+            Some("Meetings")
+        );
+        assert_eq!(config.storage_dir.parent(), Some(exe_dir().as_path()));
+    }
+
+    #[test]
+    fn new_settings_have_sensible_defaults() {
+        let config = AppConfig::default();
+        assert_eq!(config.summary_concurrency, 3);
+        assert_eq!(config.summary_interval_ms, 300);
+        assert_eq!(config.asr_backend, "auto");
+        assert_eq!(config.mic_device, None);
+        assert_eq!(config.system_device, None);
+        // 默认同时录电脑声音（开会时电脑里通常也在出声）。
+        assert!(config.capture_system);
+        // 默认不自动生成纪要：还没配大模型端点，直接跑会报错。
+        assert!(!config.generate_summary);
+        // 提示词默认就是内置那份，用户能直接看到并改。
+        assert_eq!(config.summary_prompt, crate::summary::DEFAULT_SUMMARY_PROMPT);
+    }
+
+    #[test]
+    fn config_roundtrips_through_json() {
+        let config = AppConfig::default();
+        let json = serde_json::to_string(&config).unwrap();
+        let parsed: AppConfig = serde_json::from_str(&json).unwrap();
+        assert_eq!(parsed.summary_concurrency, config.summary_concurrency);
+        assert_eq!(parsed.summary_interval_ms, config.summary_interval_ms);
+        assert_eq!(parsed.asr_backend, config.asr_backend);
+        assert_eq!(parsed.asr_executable, config.asr_executable);
+    }
+
+    #[test]
+    fn recording_devices_roundtrip_through_json() {
+        let mut config = AppConfig::default();
+        config.mic_device = Some("麦克风 (USB)".into());
+        config.system_device = Some("扬声器 (Realtek)".into());
+        config.capture_system = true;
+
+        let json = serde_json::to_string(&config).unwrap();
+        let parsed: AppConfig = serde_json::from_str(&json).unwrap();
+        assert_eq!(parsed.mic_device.as_deref(), Some("麦克风 (USB)"));
+        assert_eq!(parsed.system_device.as_deref(), Some("扬声器 (Realtek)"));
+        assert!(parsed.capture_system);
+    }
+
+    #[test]
+    fn legacy_config_without_new_fields_uses_defaults() {
+        let legacy = r#"{
+            "storage_dir":"C:\\x","asr_executable":"C:\\a","asr_model":"C:\\m",
+            "asr_vad":"C:\\v","provider":"OpenAiCompatible","api_base_url":"http://x",
+            "api_key":"k","model_name":"m"}"#;
+        let parsed: AppConfig = serde_json::from_str(legacy).unwrap();
+        assert_eq!(parsed.summary_concurrency, 3);
+        assert_eq!(parsed.summary_interval_ms, 300);
+        assert_eq!(parsed.asr_backend, "auto");
+        assert_eq!(parsed.mic_device, None);
+        assert_eq!(parsed.system_device, None);
+        assert!(parsed.capture_system);
+        assert!(!parsed.generate_summary);
+        // 老配置里没有这个字段，必须补上内置默认，而不是留空 ——
+        // 留空会让用户看到空输入框，也容易被当成"没有提示词"。
+        assert_eq!(parsed.summary_prompt, crate::summary::DEFAULT_SUMMARY_PROMPT);
+    }
+
+    #[test]
+    fn a_custom_summary_prompt_survives_a_roundtrip() {
+        let mut config = AppConfig::default();
+        config.summary_prompt = "用日语输出，只要三条要点。".into();
+
+        let json = serde_json::to_string(&config).unwrap();
+        let parsed: AppConfig = serde_json::from_str(&json).unwrap();
+        assert_eq!(parsed.summary_prompt, "用日语输出，只要三条要点。");
+    }
+}

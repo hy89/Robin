@@ -1,0 +1,54 @@
+[package]
+name = "robin"
+version = "0.1.0"
+description = "知更鸟 / Robin — 本地会议记录与摘要"
+authors = ["Robin"]
+edition = "2024"
+
+# See more keys and their definitions at https://doc.rust-lang.org/cargo/reference/manifest.html
+
+[lib]
+# The `_lib` suffix may seem redundant but it is necessary
+# to make the lib name unique and wouldn't conflict with the bin name.
+# This seems to be only an issue on Windows, see https://github.com/rust-lang/cargo/issues/8519
+name = "robin_lib"
+crate-type = ["staticlib", "cdylib", "rlib"]
+
+[build-dependencies]
+tauri-build = { version = "2", features = [] }
+
+[dependencies]
+tauri = { version = "2", features = [] }
+tauri-plugin-opener = "2"
+tauri-plugin-dialog = "2"
+serde = { version = "1", features = ["derive"] }
+serde_json = "1"
+anyhow = "1"
+chrono = { version = "0.4", features = ["clock", "serde"] }
+reqwest = { version = "0.12", default-features = false, features = ["json", "rustls-tls"] }
+tokio = { version = "1", features = ["rt-multi-thread", "macros", "time"] }
+cpal = "0.16"
+hound = "3.5"
+rusqlite = { version = "0.40.2", features = ["bundled"] }
+# 只用来把 MP4 / M4A 这类 FunASR 读不了的容器解成 WAV，因此关掉默认格式，
+# 只留 ISO BMFF（mp4/m4a/m4s）+ AAC 解码 + PCM 回退，避免白背一堆解码器。
+symphonia = { version = "0.6", default-features = false, features = ["isomp4", "aac", "pcm"] }
+
+[features]
+# 生产构建必须开这个 feature，否则 tauri 认为自己在 dev 模式，
+# 会去连 devUrl（http://localhost:1420）而不是使用内嵌的前端资源，
+# 表现就是打开 exe 报 ERR_CONNECTION_REFUSED。
+# `tauri build` 会自动加上；直接 `cargo build --release` 时必须手动 `--features custom-protocol`。
+custom-protocol = ["tauri/custom-protocol"]
+
+[dev-dependencies]
+tempfile = "3"
+
+
+# Read the optimization guideline for more details: https://tauri.app/concept/size/#cargo-configuration
+[profile.release]
+codegen-units = 1
+lto = true
+opt-level = 3
+panic = "abort"
+strip = true
