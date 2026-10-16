@@ -331,11 +331,15 @@ impl AsrRunner {
 fn parse_device(stderr: &str) -> Option<String> {
     for line in stderr.lines() {
         let line = line.trim();
-        // Vulkan：设备名在括号里
+        // Vulkan：设备名被**一对**括号包在行尾（`... on Vulkan0 (NAME)`）。
+        // 取「第一个 `(` 到最后一个 `)`」—— 名字本身可能带括号
+        // （`Intel(R) Graphics`），挨个找第一个 `)` 会把它切成 `Intel(R`；
+        // 而 rfind('(') 又会把名字里的 `(` 当成起点，切成 `R) Graphics`。
+        // 行首那段固定文案不含括号，所以这样切才是对的。
         if line.starts_with("initializing vulkan backend") {
-            if let Some((_, rest)) = line.split_once('(') {
-                if let Some((name, _)) = rest.split_once(')') {
-                    let name = name.trim();
+            if let (Some(start), Some(end)) = (line.find('('), line.rfind(')')) {
+                if start < end {
+                    let name = line[start + 1..end].trim();
                     if !name.is_empty() {
                         return Some(name.to_string());
                     }
@@ -575,7 +579,7 @@ mod tests {
 
     #[test]
     fn parses_the_vulkan_device_name_out_of_stderr() {
-        // 真实输出（本机 GTX 1060 + Intel 核显双 Vulkan 设备）
+        // 真实输出（GTX 1060 + Intel 核显双 Vulkan 设备）
         let stderr = "ggml_vulkan: Found 2 Vulkan devices:\n\
                       ggml_vulkan: 0 = NVIDIA GeForce GTX 1060 (NVIDIA) | uma: 0 | fp16: 0\n\
                       ggml_vulkan: 1 = Intel(R) UHD Graphics 630 (Intel Corporation) | uma: 1\n\
@@ -585,6 +589,19 @@ mod tests {
             parse_device(stderr).as_deref(),
             Some("NVIDIA GeForce GTX 1060")
         );
+    }
+
+    /// 设备名自己带括号时必须完整保留 —— `Intel(R) Graphics` 不能变成 `Intel(R`。
+    #[test]
+    fn keeps_parentheses_inside_the_vulkan_device_name() {
+        for name in ["Intel(R) Graphics", "Intel(R) UHD Graphics 630"] {
+            let stderr = format!(
+                "ggml_vulkan: Found 1 Vulkan devices:\n\
+                 initializing vulkan backend on Vulkan0 ({name})\n\
+                 vulkan backend ready on Vulkan0\n"
+            );
+            assert_eq!(parse_device(&stderr).as_deref(), Some(name));
+        }
     }
 
     #[test]

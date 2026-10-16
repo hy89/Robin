@@ -81,7 +81,8 @@ export default function RecordView({ onOpenSettings, onOpenMeeting }: Props) {
   const isRecording = phase === "recording";
   const isPaused = phase === "paused";
   const isLive = isRecording || isPaused;
-  const isProcessing = phase === "saving" || phase === "transcribing";
+  const isProcessing =
+    phase === "saving" || phase === "transcribing" || phase === "summarizing";
   const ready = Boolean(info?.executable_exists && info?.model_exists);
   const stages = stagesFor(session.summaryPlanned);
   const currentStage = stageIndex(phase, session.summaryPlanned);

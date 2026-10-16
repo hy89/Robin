@@ -97,13 +97,18 @@ export default function SettingsView() {
               </select>
             </Field>
 
-            <Field label="接口地址">
+            <Field label="接口地址（Base URL）">
               <input
                 value={config.api_base_url}
                 onChange={(e) => update("api_base_url", e.target.value)}
                 placeholder="https://api.openai.com/v1"
                 className="w-full rounded-lg border border-slate-200 px-3 py-2 font-mono text-sm outline-none focus:border-indigo-400"
               />
+              <p className="mt-1.5 text-xs text-slate-400">
+                填到 <span className="font-mono">/v1</span> 为止即可，例如{" "}
+                <span className="font-mono">https://api.openai.com/v1</span>。
+                末尾的 <span className="font-mono">/chat/completions</span> 可带可不带。
+              </p>
             </Field>
 
             <Field label="API Key">

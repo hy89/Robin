@@ -179,6 +179,22 @@ impl SummaryClient {
     }
 }
 
+/// 把设置里填的「接口地址」拼成真正的端点地址。
+///
+/// 那一栏本该只填 base（`https://host/v1`），但照抄别处文档时极易被填成**完整端点**
+/// （`https://host/v1/chat/completions`）。直接再拼一次就成了
+/// `.../chat/completions/chat/completions` → 服务端 404，而界面上只会显示
+/// 「纪要生成失败」，根本看不出是地址重复了。所以这里容忍两种写法。
+fn endpoint_url(base: &str, path: &str) -> String {
+    let base = base.trim().trim_end_matches('/');
+    let path = path.trim_matches('/');
+    if base.ends_with(path) {
+        base.to_string()
+    } else {
+        format!("{base}/{path}")
+    }
+}
+
 /// 单次请求，返回模型输出的文本。
 async fn complete(
     client: &Client,
@@ -189,10 +205,7 @@ async fn complete(
     let response = match config.provider {
         Provider::OpenAiCompatible => {
             client
-                .post(format!(
-                    "{}/chat/completions",
-                    config.api_base_url.trim_end_matches('/')
-                ))
+                .post(endpoint_url(&config.api_base_url, "chat/completions"))
                 .bearer_auth(&config.api_key)
                 .json(&json!({
                     "model": config.model_name,
@@ -204,10 +217,7 @@ async fn complete(
         }
         Provider::Anthropic => {
             client
-                .post(format!(
-                    "{}/messages",
-                    config.api_base_url.trim_end_matches('/')
-                ))
+                .post(endpoint_url(&config.api_base_url, "messages"))
                 .header("x-api-key", &config.api_key)
                 .header("anthropic-version", "2023-06-01")
                 .json(&json!({
@@ -413,5 +423,37 @@ mod tests {
         assert!(reduce.starts_with("只要三条要点。"));
         assert!(reduce.contains("【片段 1】\n要点一"));
         assert!(reduce.contains("【片段 2】\n要点二"));
+    }
+
+    /// 「接口地址」被填成完整端点时不能再拼一次 —— 否则 404。
+    #[test]
+    fn does_not_double_the_endpoint_path() {
+        assert_eq!(
+            endpoint_url("https://host/v1", "chat/completions"),
+            "https://host/v1/chat/completions"
+        );
+        assert_eq!(
+            endpoint_url("https://host/v1/", "chat/completions"),
+            "https://host/v1/chat/completions"
+        );
+        // 用户照抄文档填成完整端点的两种常见写法
+        assert_eq!(
+            endpoint_url("https://host/v1/chat/completions", "chat/completions"),
+            "https://host/v1/chat/completions"
+        );
+        assert_eq!(
+            endpoint_url("  https://host/v1/chat/completions/  ", "chat/completions"),
+            "https://host/v1/chat/completions"
+        );
+        // 没有版本段、直接给域名也要能拼
+        assert_eq!(
+            endpoint_url("https://host", "chat/completions"),
+            "https://host/chat/completions"
+        );
+        // Anthropic 走另一条路径，同理
+        assert_eq!(
+            endpoint_url("https://api.anthropic.com/v1/messages", "messages"),
+            "https://api.anthropic.com/v1/messages"
+        );
     }
 }
