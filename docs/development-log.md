@@ -1222,5 +1222,61 @@ cmake -DGGML_CUDA=ON -DCMAKE_CUDA_ARCHITECTURES="61;75;86;89"
 - **README 新增「Vulkan 适用性」**：Vulkan 不分核显 / 独显（驱动层 API，编出的是 SPIR-V 中间码），
   哪些世代起支持、以及 Pascal 不在 NVIDIA 最新「Vulkan 1.4 完整支持」档、580 分支是最后的 Pascal 驱动分支。
 
+## 2026-10-16（续）：用户实测报回的三个 bug
+
+用户装上新包后反馈「引擎还是被截断」「生成纪要没生效」。查下来是**三个独立的 bug**，
+其中两个跟界面无关 —— 一开始我把「截断」归因于前端 `truncate`，**判断错了**。
+
+### 1. 显卡名被括号截断（后端解析 bug，不是界面问题）
+
+`asr.rs::parse_device` 原来是 `split_once('(')` 再 `split_once(')')`：
+
+```
+... initializing vulkan backend on Vulkan0 (Intel(R) Graphics)
+                                                ↑ 第一个 '('    ↑ 第一个 ')'（在名字中间）
+→ "Intel(R)"
+```
+
+显卡名 **`Intel(R) Graphics` 自带括号**，所以被切断成 `Intel(R`。
+之前一直没暴露，是因为 GTX 1060 那台设备名是 `NVIDIA GeForce GTX 1060`，**不含括号**。
+
+**修法**：取「**第一个 `(` 到最后一个 `)`**」。
+
+⚠️ 中间翻过一次车：我先写成 `rfind('(') .. rfind(')')`，结果名字里的 `(` 被当成起点，
+切出 `R) Graphics` —— 是当场加的回归测试 `keeps_parentheses_inside_the_vulkan_device_name`
+抓出来的。**前端 `truncate` 也是真问题，但它只是次要的一层**（上一轮已改）。
+
+### 2. 「生成纪要」阶段不显示（新阶段漏接线）
+
+上一轮给 `JobPhase` 加了 `"summarizing"`，但 `RecordView` 里
+`isProcessing` 仍只判 `saving || transcribing` —— 进入生成纪要时
+`isLive` 和 `isProcessing` 同时为 false，卡片掉回「开始记录会议」的开始页，
+看起来就像流程直接结束了（底下那个小流程条根本注意不到）。
+
+**修法**：`isProcessing` 补上 `summarizing`。
+
+### 3. 纪要生成必然失败：接口地址被拼了两次
+
+`summary.rs` 原来写死 `format!("{}/chat/completions", base)`。
+用户把设置里的「接口地址」填成了**完整端点**（`…/v1/chat/completions`），于是：
+
+```
+…/v1/chat/completions/chat/completions   → 404
+```
+
+而报错只显示「纪要生成失败」，完全看不出是地址重复 ——
+这次是靠手工读 `config.json` 才定位的。**这正是 `docs/TODO.md` 第 1 条（运行日志落盘）的动机。**
+
+**修法**：新增 `endpoint_url()`，base 已经以该路径结尾就不再拼一次（OpenAI 与 Anthropic 两条路径都走它）；
+设置页那一栏改名 **「接口地址（Base URL）」** 并加提示「末尾的 `/chat/completions` 可带可不带」。
+
+### 验收
+
+- `cargo test --lib` → **112 passed / 0 failed**（新增 3 条：括号设备名、CUDA 设备名、地址不重复）
+- `npx tsc --noEmit` / `npm run build`：通过
+- **端到端**：`asr_probe` 输出由 `实际使用：Vulkan · Intel(R` 变为
+  **`实际使用：Vulkan · Intel(R) Graphics`** —— 证明后端解析修好了
+- 安装包重打：`Robin (CUDA)` 615 MiB / `Robin (Universal)` 244 MiB
+
 
 

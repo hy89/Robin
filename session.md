@@ -24,6 +24,7 @@ ASR 用 **FunASR / SenseVoiceSmall 的 llama.cpp + GGUF 版**，随包分发，�
 | 用途 | 怎么拿 |
 |---|---|
 | **开发日志 / 决策记录** | 本仓库 `docs/development-log.md` —— **每个里程碑的关键决策、实测数据、踩过的坑都在里面**。要理解"为什么这么设计"去读它 |
+| **待办** | 本仓库 `docs/TODO.md` —— 还没做、但已经想清楚要做什么的事（含验收标准）。接手前先看它 |
 | **meetily**（UI / 打包 / 架构 / macOS 参考） | <https://github.com/Zackriya-Solutions/meetily> —— 需要时 clone 一份，**不用拷来拷去** |
 | **FunASR 运行时可执行文件** | <https://github.com/modelscope/FunASR/releases>，标签 `runtime-llamacpp-v0.2.6` |
 | **GGUF 模型** | <https://huggingface.co/FunAudioLLM/SenseVoiceSmall-GGUF>、<https://huggingface.co/FunAudioLLM/fsmn-vad-GGUF> |
@@ -59,7 +60,7 @@ ASR 用 **FunASR / SenseVoiceSmall 的 llama.cpp + GGUF 版**，随包分发，�
 
 **当前质量基线**（2026-10-16 在装有 Rust 1.99 + MSVC 的机器上**实测**）：
 
-- `cargo test --lib` → **110 passed / 0 failed**（0.45s）—— 与预期（101 + 新增 10）完全一致
+- `cargo test --lib` → **112 passed / 0 failed**（0.4s）
 - `cargo check --all-targets` → **0 warning / 0 error** ✅
 - `npx tsc --noEmit` → 无错 ✅
 - `npm run build` → 通过（JS 282.4 KB / CSS 25.2 KB）✅
