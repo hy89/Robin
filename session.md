@@ -96,7 +96,7 @@ cuda 版带 CUDA 构建 + cuBLAS DLL、通用版带 CPU + Vulkan 两个构建。
 3. **ASR 引擎插件化**：引擎目前是**编译期写死**的，换模型要改代码重打包。
    候选（Qwen3-ASR / MiMo v2.5 ASR）的对比分析还没做，见 `docs/TODO.md` 第 2 条
    —— 那条明确写了「先别动手」。
-4. **说话人分离**：没做。**PDF 导出**也没做（Markdown 与 Word 已有）。
+4. **说话人分离**：没做。（导出已经支持 Markdown 与 Word，PDF 不做。）
 
 已经交付、别再当成待办的：通用版安装包、GUI 端到端验证（用户实机跑过很多轮：
 录音 / 导入 / 中断 / 导出都点过）、Markdown 与 Word 导出。

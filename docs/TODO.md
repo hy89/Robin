@@ -6,6 +6,31 @@
 
 ---
 
+## 2026-10-18
+
+### 15. CUDA 加速变体（覆盖 GTX 10/16 系与 RTX 20 系）
+
+**动机**：目前对外只发**通用版**（CPU + Vulkan）。CUDA 变体的打包链路是通的
+（`npm run build:cuda`、`tauri.cuda.conf.json`、cuBLAS 与 NVIDIA 许可都已就位），
+但**官方构建只含计算能力 8.6 的机器码**，只有 RTX 30 / 40 系能用。
+GTX 10 / 16 系与 RTX 20 系装上去会退回 CPU（实测 GTX 1060 报
+`no GPU backend is available`）。
+
+**要做什么**：按目标架构自己重建 FunASR 的 CUDA 引擎，至少覆盖
+`sm_61`（GTX 10 系）/ `sm_75`（RTX 20 系），最好用 `CMAKE_CUDA_ARCHITECTURES`
+一次打进多个架构。构建产物放进 `vendor/runtime/funasr/`，其余打包链路不用改。
+
+**先想清楚的问题**：
+
+- 多架构一起打进一个 exe 会让体积再涨多少（现在 CUDA 包已经 615 MiB）
+- 是否值得为老卡单独出一个包 —— Vulkan 在这些卡上实测已快 5 倍（GTX 1060）
+- 自己编的引擎要不要一并附上 NVIDIA 许可文件
+
+**验收**：在 GTX 1060 上装 CUDA 变体，界面显示 `实际使用：CUDA · NVIDIA GeForce GTX 1060`，
+且耗时优于同机 Vulkan。
+
+---
+
 ## 2026-10-17
 
 > 同一天两批：第 3~5 条是上午那轮，第 6~9 条是用户第二轮实机反馈。
