@@ -40,7 +40,8 @@ CREATE TABLE IF NOT EXISTS meetings (
     has_summary     INTEGER NOT NULL DEFAULT 0,
     imported        INTEGER NOT NULL DEFAULT 0,
     excerpt         TEXT NOT NULL DEFAULT '',
-    transcript_text TEXT NOT NULL DEFAULT ''
+    transcript_text TEXT NOT NULL DEFAULT '',
+    transcribed     INTEGER NOT NULL DEFAULT 0
 );
 CREATE INDEX IF NOT EXISTS meetings_created_ts ON meetings(created_ts DESC);
 ";
@@ -55,7 +56,10 @@ CREATE INDEX IF NOT EXISTS meetings_created_ts ON meetings(created_ts DESC);
 /// 结果版本号被写成了 2、表却还是缺 `imported` 列的旧结构，
 /// 用户一启动就 `no such column: imported`。所以 v3 存在的唯一意义
 /// 就是**让那些已经被写成 v2 的坏库再重建一次**。
-const SCHEMA_VERSION: i32 = 3;
+///
+/// v4：新增 `transcribed`（转写**是否执行过**），用来区分「没转过」和
+/// 「转过了但这段录音里没人声」—— 以前两者都靠正文是否为空判断，会一起显示成「未转写」。
+const SCHEMA_VERSION: i32 = 4;
 
 pub fn set_db_path(path: PathBuf) {
     let _ = DB_PATH.set(path);
@@ -111,6 +115,12 @@ pub struct MeetingSummary {
     pub created_at: String,
     pub created_ts: i64,
     pub duration_secs: f64,
+    /// 转写**是否执行过**（跑完并落了盘，哪怕一个字都没识别出来）。
+    ///
+    /// 与 `has_transcript` 刻意分开：没转过 / 被中断是 `transcribed = false`，
+    /// 转完了但这段录音里没人声是 `transcribed = true` 且 `has_transcript = false`。
+    pub transcribed: bool,
+    /// 转写正文是否**非空**（列表预览、搜索用）。
     pub has_transcript: bool,
     pub has_summary: bool,
     /// 是导入的外部音频（而不是本应用录的）。
@@ -127,6 +137,8 @@ pub struct MeetingDetail {
     pub created_at: String,
     pub created_ts: i64,
     pub duration_secs: f64,
+    /// 转写是否执行过（哪怕没识别出任何文字）。
+    pub transcribed: bool,
     pub has_summary: bool,
     pub audio_file: Option<String>,
     pub source_audio: Option<String>,
@@ -232,7 +244,7 @@ impl History {
             .map(|value| format!("%{}%", escape_like(value)));
         let mut statement = self.conn.prepare(
             "SELECT directory, title, created_at, created_ts, duration_secs,
-                    has_transcript, has_summary, imported, excerpt
+                    has_transcript, has_summary, imported, excerpt, transcribed
              FROM meetings
              WHERE ?1 IS NULL
                 OR title LIKE ?1 ESCAPE '\\'
@@ -250,6 +262,7 @@ impl History {
                 has_summary: row.get::<_, i64>(6)? != 0,
                 imported: row.get::<_, i64>(7)? != 0,
                 excerpt: row.get(8)?,
+                transcribed: row.get::<_, i64>(9)? != 0,
             })
         })?;
         let mut meetings = Vec::new();
@@ -273,12 +286,15 @@ impl History {
         let summary_markdown = read_text(&directory.join(SUMMARY_FILE));
         let segments = asr::parse_markdown(&transcript_markdown);
         let transcript_text = plain_text(&transcript_markdown, &segments);
+        // 先算：下面会把 `manifest` 的字段移进结构体。
+        let transcribed = was_transcribed(&manifest, &transcript_text);
         Ok(MeetingDetail {
             directory: key(directory),
             title: manifest.title,
             created_at: manifest.created_at,
             created_ts: manifest.created_ts,
             duration_secs: manifest.duration_secs,
+            transcribed,
             has_summary: !summary_markdown.trim().is_empty(),
             audio_file: manifest.audio_file,
             source_audio: manifest.source_audio,
@@ -288,7 +304,9 @@ impl History {
             asr_device: manifest.asr_device,
             segments,
             transcript_text,
-            summary_markdown,
+            // 老文件可能带着开头空行（模型以前爱在正文前加两三个换行），
+            // 详情页是 `<pre>`，会原样渲染成「纪要没顶格」。读的时候就抹掉。
+            summary_markdown: summary_markdown.trim().to_string(),
         })
     }
 
@@ -362,11 +380,13 @@ impl History {
         let transcript_markdown = read_text(&directory.join(TRANSCRIPT_FILE));
         let segments = asr::parse_markdown(&transcript_markdown);
         let transcript_text = plain_text(&transcript_markdown, &segments);
+        // 先算出来：`transcript_text` 下面会被移进 params。
+        let transcribed = was_transcribed(manifest, &transcript_text);
         self.conn.execute(
             "INSERT INTO meetings
                 (directory, title, created_at, created_ts, updated_at, duration_secs,
-                 has_transcript, has_summary, imported, excerpt, transcript_text)
-             VALUES (?1, ?2, ?3, ?4, ?5, ?6, ?7, ?8, ?9, ?10, ?11)
+                 has_transcript, has_summary, imported, excerpt, transcript_text, transcribed)
+             VALUES (?1, ?2, ?3, ?4, ?5, ?6, ?7, ?8, ?9, ?10, ?11, ?12)
              ON CONFLICT(directory) DO UPDATE SET
                 title = excluded.title,
                 created_at = excluded.created_at,
@@ -377,7 +397,8 @@ impl History {
                 has_summary = excluded.has_summary,
                 imported = excluded.imported,
                 excerpt = excluded.excerpt,
-                transcript_text = excluded.transcript_text",
+                transcript_text = excluded.transcript_text,
+                transcribed = excluded.transcribed",
             params![
                 key(directory),
                 manifest.title,
@@ -386,10 +407,11 @@ impl History {
                 manifest.updated_at,
                 manifest.duration_secs,
                 i64::from(!transcript_text.trim().is_empty()),
-                i64::from(directory.join(SUMMARY_FILE).is_file()),
+                i64::from(has_summary(directory)),
                 i64::from(manifest.source_audio.is_some()),
                 excerpt(&transcript_text),
                 transcript_text,
+                i64::from(transcribed),
             ],
         )?;
         Ok(())
@@ -403,6 +425,27 @@ fn key(directory: &Path) -> String {
 
 fn read_text(path: &Path) -> String {
     std::fs::read_to_string(path).unwrap_or_default()
+}
+
+/// 这场会议的转写**是否执行过**。
+///
+/// 主判据是清单里的 `transcribe_secs` —— `persist_transcript` 无论有没有识别出文字
+/// 都会写它，而被中断则根本走不到那一步。
+///
+/// 但老版本（2026-10-15 之前）的清单里没有这个字段，那时转写过的会议会有正文却没有耗时。
+/// 所以「正文非空」也算执行过，否则升级后老会议会集体变成「未转写」。
+fn was_transcribed(manifest: &MeetingManifest, transcript_text: &str) -> bool {
+    manifest.transcribe_secs.is_some() || !transcript_text.trim().is_empty()
+}
+
+/// 这场会议有没有纪要。
+///
+/// 判据是「`summary.md` 存在**且内容非空**」—— 列表和详情必须用同一个口径。
+/// 之前列表看「文件在不在」、详情看「内容空不空」，一旦磁盘上留下一个空的
+/// `summary.md`（模型返回空正文就会这样），列表会亮出「纪要」标签、
+/// 点进去却什么都没有。
+fn has_summary(directory: &Path) -> bool {
+    !read_text(&directory.join(SUMMARY_FILE)).trim().is_empty()
 }
 
 /// 把转写 markdown 变成纯文本；解析不出分段时退回原文。
@@ -496,7 +539,10 @@ pub fn persist_transcript(
 /// 顺序和 `persist_transcript` 同理：索引看到 `updated_at` 变了才去重读文件。
 /// 只覆盖 `summary_secs`，转写那几项保持原样 —— 重新生成纪要不该抹掉转写记录。
 pub fn write_summary(directory: &Path, markdown: &str, summary_secs: Option<f64>) -> Result<()> {
-    std::fs::write(directory.join(SUMMARY_FILE), markdown).context("写入 summary.md 失败")?;
+    // 落盘前统一去掉首尾空白：模型经常在正文前带两三个空行，
+    // 详情页是 `<pre>`，会原样显示成「纪要没顶格」。
+    std::fs::write(directory.join(SUMMARY_FILE), markdown.trim())
+        .context("写入 summary.md 失败")?;
     let mut manifest = read_manifest(directory)?
         .ok_or_else(|| anyhow!("会议缺少 metadata.json：{}", directory.display()))?;
     manifest.updated_at = timestamp_at(Local::now());
@@ -506,27 +552,30 @@ pub fn write_summary(directory: &Path, markdown: &str, summary_secs: Option<f64>
     write_manifest(directory, &manifest)
 }
 
-/// 把一场会议导成 Markdown：标题 + 元信息 + 纪要 + 转写全文。
+/// 导出件里的元信息行（标签 + 值）。
 ///
-/// 没生成纪要就不写那一节 —— 导出件里留个「## 会议纪要 / 无」只是噪音。
-pub fn export_markdown(detail: &MeetingDetail) -> String {
-    let mut out = String::new();
-    out.push_str(&format!("# {}\n\n", detail.title));
-    out.push_str(&format!("- 时间：{}\n", detail.created_at));
-    out.push_str(&format!(
-        "- 时长：{}\n",
-        format_duration(detail.duration_secs)
-    ));
-    out.push_str(&format!(
-        "- 来源：{}\n",
-        if detail.source_audio.is_some() {
-            "导入的音频"
-        } else {
-            "本应用录制"
-        }
-    ));
+/// Markdown 与 Word 两种格式共用这一份，不会出现「Markdown 导出了这项、Word 没导出」。
+pub fn export_meta(detail: &MeetingDetail) -> Vec<(&'static str, String)> {
+    let mut rows = vec![
+        (
+            "时间",
+            detail.created_at.clone(),
+        ),
+        (
+            "时长",
+            format_duration(detail.duration_secs),
+        ),
+        (
+            "来源",
+            if detail.source_audio.is_some() {
+                "导入的音频".to_string()
+            } else {
+                "本应用录制".to_string()
+            },
+        ),
+    ];
     if let Some(source) = &detail.source_audio {
-        out.push_str(&format!("- 原始文件：`{source}`\n"));
+        rows.push(("原始文件", source.clone()));
     }
     // 转写引擎与耗时：排查「这场怎么转得这么慢」时最需要的两条信息。
     if let Some(backend) = &detail.asr_backend {
@@ -535,13 +584,25 @@ pub fn export_markdown(detail: &MeetingDetail) -> String {
             .as_deref()
             .map(|name| format!("（{name}）"))
             .unwrap_or_default();
-        out.push_str(&format!("- 转写引擎：{backend}{device}\n"));
+        rows.push(("转写引擎", format!("{backend}{device}")));
     }
     if let Some(secs) = detail.transcribe_secs {
-        out.push_str(&format!("- 转写耗时：{}\n", format_secs(secs)));
+        rows.push(("转写耗时", format_secs(secs)));
     }
     if let Some(secs) = detail.summary_secs {
-        out.push_str(&format!("- 纪要耗时：{}\n", format_secs(secs)));
+        rows.push(("纪要耗时", format_secs(secs)));
+    }
+    rows
+}
+
+/// 把一场会议导成 Markdown：标题 + 元信息 + 纪要 + 转写全文。
+///
+/// 没生成纪要就不写那一节 —— 导出件里留个「## 会议纪要 / 无」只是噪音。
+pub fn export_markdown(detail: &MeetingDetail) -> String {
+    let mut out = String::new();
+    out.push_str(&format!("# {}\n", detail.title));
+    for (label, value) in export_meta(detail) {
+        out.push_str(&format!("- {label}：{value}\n"));
     }
     out.push('\n');
 
@@ -1155,24 +1216,113 @@ INSERT INTO meetings (directory, title, created_at, updated_at)
         fixture.history.reconcile(&fixture.storage).unwrap();
         assert!(!fixture.history.list(None).unwrap()[0].has_summary);
 
-        write_summary(&directory, "## 会议结论\n无\n", Some(8.3)).unwrap();
+        // 故意带上首尾空白：模型经常这么回，落盘前必须抹掉，
+        // 否则详情页 `<pre>` 里看起来就是「纪要没顶格」。
+        write_summary(&directory, "\n\n## 会议结论\n无\n\n", Some(8.3)).unwrap();
         fixture.history.index_directory(&directory).unwrap();
 
         assert_eq!(
             std::fs::read_to_string(directory.join(SUMMARY_FILE)).unwrap(),
-            "## 会议结论\n无\n"
+            "## 会议结论\n无"
         );
         assert!(fixture.history.list(None).unwrap()[0].has_summary);
         let detail = fixture.history.get(&directory).unwrap();
-        assert_eq!(detail.summary_markdown, "## 会议结论\n无\n");
+        assert_eq!(detail.summary_markdown, "## 会议结论\n无");
         assert_eq!(detail.summary_secs, Some(8.3));
         // 只写纪要时不该顺手把转写耗时清掉（两项是分开记的）
         assert_eq!(detail.transcribe_secs, None);
     }
 
+    /// 磁盘上已经存在的老纪要可能带开头空行，读出来也要抹掉。
     #[test]
-    fn write_summary_keeps_the_transcription_stats_intact() {
+    fn a_summary_file_with_leading_blank_lines_reads_back_trimmed() {
         let fixture = Fixture::new();
+        let directory = fixture.meeting("a", "周会", 1_760_000_000, Some("**1 · 00:00:01.000 --> 00:00:02.000**\n讨论\n\n"));
+        std::fs::write(directory.join(SUMMARY_FILE), "\n\n## 会议结论\n无\n\n").unwrap();
+
+        let detail = fixture.history.get(&directory).unwrap();
+        assert_eq!(detail.summary_markdown, "## 会议结论\n无");
+        assert!(detail.has_summary);
+    }
+
+    /// 空 `summary.md` 不算有纪要 —— 列表与详情必须同口径，
+    /// 否则会亮出一个点进去什么都没有的「纪要」标签。
+    #[test]
+    fn an_empty_summary_file_does_not_count_as_a_summary() {
+        let fixture = Fixture::new();
+        let directory = fixture.meeting("a", "周会", 1_760_000_000, Some("**1 · 00:00:01.000 --> 00:00:02.000**\n讨论\n\n"));
+        std::fs::write(directory.join(SUMMARY_FILE), "   \n\n").unwrap();
+        fixture.history.index_directory(&directory).unwrap();
+
+        assert!(!fixture.history.list(None).unwrap()[0].has_summary);
+        assert!(!fixture.history.get(&directory).unwrap().has_summary);
+    }
+
+    /// 「转写执行过但没人声」不能和「压根没转过」混为一谈 ——
+    /// 以前两者都看正文是否为空，列表里一律显示「未转写」，
+    /// 用户会以为转写根本没跑（其实跑了，只是这段录音没说话）。
+    #[test]
+    fn a_silent_recording_is_transcribed_but_has_no_transcript() {
+        let fixture = Fixture::new();
+
+        // 转写跑完了，但一个字都没识别出来
+        let silent = fixture.meeting("silent", "静音会议", 1_760_000_100, Some(""));
+        let mut manifest = read_manifest(&silent).unwrap().unwrap();
+        manifest.transcribe_secs = Some(1.2);
+        manifest.updated_at = timestamp_at(Local::now());
+        write_manifest(&silent, &manifest).unwrap();
+
+        // 压根没转过
+        let untouched = fixture.meeting("untouched", "没转过", 1_760_000_000, None);
+
+        fixture.history.index_directory(&silent).unwrap();
+        fixture.history.index_directory(&untouched).unwrap();
+
+        let rows = fixture.history.list(None).unwrap();
+        let silent_row = rows.iter().find(|row| row.directory == key(&silent)).unwrap();
+        let untouched_row = rows
+            .iter()
+            .find(|row| row.directory == key(&untouched))
+            .unwrap();
+
+        assert!(silent_row.transcribed, "跑完了就该算「转写已执行」");
+        assert!(!silent_row.has_transcript, "没识别出文字，正文是空的");
+        assert!(!untouched_row.transcribed, "没跑过就是没跑过");
+        assert!(!untouched_row.has_transcript);
+
+        // 详情页也要能区分，否则只能靠正文猜
+        assert!(fixture.history.get(&silent).unwrap().transcribed);
+        assert!(!fixture.history.get(&untouched).unwrap().transcribed);
+    }
+
+    /// 老版本清单里没有 `transcribe_secs`，那时转写过的会议会有正文却没耗时。
+    /// 只要正文非空就仍算「执行过」，否则升级后老会议的「未转写」标签会集体冒出来。
+    #[test]
+    fn a_legacy_meeting_with_text_counts_as_transcribed() {
+        let fixture = Fixture::new();
+        let directory = fixture.meeting(
+            "legacy",
+            "老会议",
+            1_760_000_000,
+            Some("**1 · 00:00:01.000 --> 00:00:02.000**\n讨论\n\n"),
+        );
+        // 前提：这份清单确实没有耗时字段
+        assert!(
+            read_manifest(&directory)
+                .unwrap()
+                .unwrap()
+                .transcribe_secs
+                .is_none()
+        );
+
+        fixture.history.index_directory(&directory).unwrap();
+        let row = &fixture.history.list(None).unwrap()[0];
+        assert!(row.transcribed);
+        assert!(row.has_transcript);
+    }
+
+    #[test]
+    fn write_summary_keeps_the_transcription_stats_intact() {        let fixture = Fixture::new();
         let directory = fixture.meeting("a", "周会", 1_760_000_000, None);
         persist_transcript(&directory, &sample_transcript(), &sample_run()).unwrap();
 

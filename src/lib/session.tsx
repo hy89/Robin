@@ -4,12 +4,18 @@ import {
   useContext,
   useEffect,
   useMemo,
+  useRef,
   useState,
   type ReactNode,
 } from "react";
 import { listen } from "@tauri-apps/api/event";
 import * as api from "./api";
-import type { AsrFinished, RecordingOptions, SummaryFinished } from "./types";
+import type {
+  AppConfig,
+  AsrFinished,
+  RecordingOptions,
+  SummaryFinished,
+} from "./types";
 
 /**
  * 一次「录音 → 转写」任务所处的阶段。
@@ -25,6 +31,8 @@ export type JobPhase =
   | "transcribing"
   | "summarizing"
   | "done"
+  /** 用户主动点了「停止」。**不是出错**，界面上要说「已中断」而不是「失败」。 */
+  | "cancelled"
   | "error";
 
 /** 最近一次转写实际跑在哪、跑了多久（来自后端的 `asr-finished`）。 */
@@ -35,6 +43,18 @@ export interface AsrRunState {
   device: string | null;
   /** 转写耗时（秒）。 */
   secs: number;
+}
+
+/**
+ * 需要**弹窗**告知用户的异常。
+ *
+ * 页面上那行小字太容易被错过 —— 用户切到别的页面、或者根本没往下看，
+ * 结果就是「跑完了但什么都没生成，也没有任何提示」。纪要失败走这里弹出来。
+ */
+export interface Notice {
+  kind: "error" | "warning";
+  title: string;
+  message: string;
 }
 
 export interface SessionValue {
@@ -62,6 +82,12 @@ export interface SessionValue {
    * 非致命提示。比如自动生成纪要失败：转写本身是成功的，不该把整条任务判成出错。
    */
   warning: string;
+  /** 需要弹窗的异常；没有时为 null。 */
+  notice: Notice | null;
+  /** 主动弹一个窗（会议详情页手动生成纪要失败时也用它）。 */
+  notify: (notice: Notice) => void;
+  /** 关掉弹窗。 */
+  dismissNotice: () => void;
   /**
    * 最近一次转写实际用的后端与耗时。设置里填的是 `auto`，界面要显示的是
    * 「这次到底跑在 CPU 还是显卡上」，只有后端知道。
@@ -90,6 +116,8 @@ export interface SessionValue {
   stopRecording: () => Promise<void>;
   pauseRecording: () => Promise<void>;
   resumeRecording: () => Promise<void>;
+  /** 中断正在跑的转写 / 纪要。 */
+  cancelJob: () => Promise<void>;
   /** 导入一个外部音频文件：建会议目录、拷贝、转写、入库。 */
   importAudio: (path: string) => Promise<void>;
   /** 让侧栏重新拉一次会议列表（改名 / 删除后调用）。 */
@@ -129,15 +157,43 @@ export function SessionProvider({ children }: { children: ReactNode }) {
   const [meetingDirectory, setMeetingDirectory] = useState<string | null>(null);
   const [error, setError] = useState("");
   const [warning, setWarning] = useState("");
+  const [notice, setNotice] = useState<Notice | null>(null);
   const [historyVersion, setHistoryVersion] = useState(0);
   const [lastRun, setLastRun] = useState<AsrRunState | null>(null);
   const [summarySecs, setSummarySecs] = useState<number | null>(null);
   const [summaryPlanned, setSummaryPlanned] = useState(false);
 
+  /**
+   * 这一轮任务是否被用户主动中断过。
+   *
+   * 用 ref 而不是 state：它只在 catch 里被读一次，不需要触发重渲染；
+   * 放 state 还会因为异步回调里读到旧值而出错。
+   */
+  const cancelRequested = useRef(false);
+
   const bumpHistory = useCallback(
     () => setHistoryVersion((version) => version + 1),
     [],
   );
+
+  const notify = useCallback((next: Notice) => setNotice(next), []);
+  const dismissNotice = useCallback(() => setNotice(null), []);
+
+  /**
+   * 中断当前任务。
+   *
+   * 先记下「是我点的停止」，再去通知后端 —— 顺序不能反：后端可能瞬间就返回失败，
+   * 那时如果标记还没置上，这次中断就会被当成真正的错误弹给用户。
+   */
+  const cancelJob = useCallback(async () => {
+    cancelRequested.current = true;
+    setStatusText("正在中断…");
+    try {
+      await api.cancelJob();
+    } catch {
+      // 任务可能刚好自己结束了，无所谓
+    }
+  }, []);
 
   /** 开始新任务时把上一轮的耗时/后端清掉，免得旧数字挂在新任务上。 */
   const clearRunInfo = useCallback(() => {
@@ -201,25 +257,87 @@ export function SessionProvider({ children }: { children: ReactNode }) {
       .catch(() => {});
   }, []);
 
+  /**
+   * 这一轮任务会不会生成纪要 —— 流程条按它决定显不显示「生成纪要」那一步。
+   *
+   * 开关开着但没填 API Key 时**不算**：那一步永远走不到，不该排进流程条。
+   */
+  function summaryIsPlanned(config: AppConfig | null): boolean {
+    return Boolean(config?.generate_summary && config.api_key.trim());
+  }
+
+  /**
+   * 转写之后的「自动生成纪要」这一步。**录音和导入共用**它，
+   * 两条路径的行为才不会再次跑偏。
+   *
+   * 纪要是「锦上添花」：失败只提示 + 弹窗，不推翻已经成功的转写。
+   *
+   * @returns 是否被用户中断（调用方据此不再宣告「转写完成」）
+   */
+  const runSummaryStep = useCallback(
+    async (directory: string, config: AppConfig | null): Promise<boolean> => {
+      if (!config?.generate_summary) return false;
+      if (!config.api_key.trim()) {
+        setWarning(
+          "已跳过自动生成纪要：还没有配置大模型 API Key（去「设置」填写，或关掉这个开关）",
+        );
+        return false;
+      }
+      // 独立阶段，流程条才会从「转写」走到「生成纪要」。
+      setPhase("summarizing");
+      setStatusText("正在生成会议纪要…");
+      try {
+        await api.generateSummary(directory);
+        return false;
+      } catch (err) {
+        if (cancelRequested.current) {
+          setStatusText("已中断");
+          setPhase("cancelled");
+          return true;
+        }
+        const message = String(err);
+        setWarning(`纪要生成失败：${message}`);
+        // 弹窗，别只留一行小字 —— 用户错过它就会以为「跑完了但什么都没生成」。
+        setNotice({ kind: "warning", title: "纪要生成失败", message });
+        return false;
+      } finally {
+        bumpHistory();
+      }
+    },
+    [bumpHistory],
+  );
+
   const runTranscription = useCallback(
     async (directory: string) => {
       setError("");
       setWarning("");
+      setNotice(null);
       clearRunInfo();
       setMeetingDirectory(directory);
+
+      // 用户可能在「保存录音」那一步就点了停止。录音已经落盘，别再往下跑转写。
+      if (cancelRequested.current) {
+        setStatusText("已中断：录音已保存，但没有转写");
+        setPhase("cancelled");
+        return;
+      }
+
       setPhase("transcribing");
       setStatusText("正在转写，请稍候…");
 
       // 先读配置：流程条要靠它决定显不显示「生成纪要」这一步，
       // 等转写完再读就来不及了。读失败按「不生成」处理。
       const config = await api.getConfig().catch(() => null);
-      setSummaryPlanned(
-        Boolean(config?.generate_summary && config.api_key.trim()),
-      );
+      setSummaryPlanned(summaryIsPlanned(config));
 
       try {
         await api.transcribeMeeting(directory);
       } catch (err) {
+        if (cancelRequested.current) {
+          setStatusText("已中断：这场会议没有转写结果");
+          setPhase("cancelled");
+          return;
+        }
         setError(String(err));
         setStatusText("");
         setPhase("error");
@@ -228,65 +346,74 @@ export function SessionProvider({ children }: { children: ReactNode }) {
         bumpHistory();
       }
 
-      // 自动生成纪要是「锦上添花」：失败只提示，不推翻已经成功的转写。
-      if (config?.generate_summary) {
-        if (!config.api_key.trim()) {
-          setWarning(
-            "已跳过自动生成纪要：还没有配置大模型 API Key（去「设置」填写，或关掉这个开关）",
-          );
-        } else {
-          // 独立阶段，流程条才会从「转写」走到「生成纪要」。
-          setPhase("summarizing");
-          setStatusText("正在生成会议纪要…");
-          try {
-            await api.generateSummary(directory);
-          } catch (err) {
-            setWarning(`纪要生成失败：${err}`);
-          } finally {
-            bumpHistory();
-          }
-        }
-      }
+      if (await runSummaryStep(directory, config)) return;
 
       setStatusText("转写完成");
       setPhase("done");
     },
-    [bumpHistory, clearRunInfo],
+    [bumpHistory, clearRunInfo, runSummaryStep],
   );
 
+  /**
+   * 导入一个外部音频。
+   *
+   * 转写之后的收尾（要不要自动生成纪要）必须和录音走**同一套**逻辑 ——
+   * 之前这里是单独写的，压根没调 `generateSummary`，于是「自动生成纪要」
+   * 在导入模式下静默失效：没有纪要、历史里没有纪要标签、流程条也少一格。
+   */
   const importAudio = useCallback(
     async (path: string) => {
       setError("");
       setWarning("");
+      setNotice(null);
+      cancelRequested.current = false;
       clearRunInfo();
       setMeetingDirectory(null);
       clearLevels();
       setCapturingSystem(false);
       setDurationSecs(0);
-      setSummaryPlanned(false); // 导入不走自动纪要，流程条别多一格
+
+      // 同样先读配置：导入也会走「生成纪要」这一步，流程条要提前排上。
+      const config = await api.getConfig().catch(() => null);
+      setSummaryPlanned(summaryIsPlanned(config));
+
       setPhase("transcribing");
       setStatusText("正在导入并转写，请稍候…");
+
+      let directory: string;
       try {
         const outcome = await api.importAudio(path);
+        directory = outcome.directory;
         setMeetingDirectory(outcome.directory);
         setDurationSecs(outcome.transcript.duration_secs ?? 0);
-        setStatusText("转写完成");
-        setPhase("done");
       } catch (err) {
+        if (cancelRequested.current) {
+          setStatusText("已中断：音频已归档，但没有转写");
+          setPhase("cancelled");
+          return;
+        }
         setError(String(err));
         setStatusText("");
         setPhase("error");
+        return;
       } finally {
         bumpHistory();
       }
+
+      if (await runSummaryStep(directory, config)) return;
+
+      setStatusText("转写完成");
+      setPhase("done");
     },
-    [bumpHistory, clearLevels, clearRunInfo],
+    [bumpHistory, clearLevels, clearRunInfo, runSummaryStep],
   );
 
   const startRecording = useCallback(
     async (options: RecordingOptions) => {
       setError("");
       setWarning("");
+      setNotice(null);
+      cancelRequested.current = false;
       clearRunInfo();
       setMeetingDirectory(null);
       clearLevels();
@@ -344,6 +471,7 @@ export function SessionProvider({ children }: { children: ReactNode }) {
 
   const reset = useCallback(() => {
     setPhase("idle");
+    cancelRequested.current = false;
     clearLevels();
     clearRunInfo();
     setCapturingSystem(false);
@@ -352,6 +480,7 @@ export function SessionProvider({ children }: { children: ReactNode }) {
     setMeetingDirectory(null);
     setError("");
     setWarning("");
+    setNotice(null);
     setSummaryPlanned(false);
   }, [clearLevels, clearRunInfo]);
 
@@ -368,6 +497,9 @@ export function SessionProvider({ children }: { children: ReactNode }) {
       meetingDirectory,
       error,
       warning,
+      notice,
+      notify,
+      dismissNotice,
       lastRun,
       summarySecs,
       summaryPlanned,
@@ -383,6 +515,7 @@ export function SessionProvider({ children }: { children: ReactNode }) {
       stopRecording,
       pauseRecording,
       resumeRecording,
+      cancelJob,
       importAudio,
       refreshHistory: bumpHistory,
       reset,
@@ -399,6 +532,9 @@ export function SessionProvider({ children }: { children: ReactNode }) {
       meetingDirectory,
       error,
       warning,
+      notice,
+      notify,
+      dismissNotice,
       lastRun,
       summarySecs,
       summaryPlanned,
@@ -407,6 +543,7 @@ export function SessionProvider({ children }: { children: ReactNode }) {
       stopRecording,
       pauseRecording,
       resumeRecording,
+      cancelJob,
       importAudio,
       bumpHistory,
       reset,

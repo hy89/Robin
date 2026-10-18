@@ -1,13 +1,15 @@
 import { useEffect, useState, type ReactNode } from "react";
 import { open } from "@tauri-apps/plugin-dialog";
 import {
+  appPaths,
   asrInfo,
   getConfig,
+  revealLogFolder,
   saveConfig,
   summaryPromptDefault,
 } from "../lib/api";
 import { backendOptions, CUDA_CAVEAT } from "../lib/asr";
-import type { AppConfig, AsrInfo, Provider } from "../lib/types";
+import type { AppConfig, AppPaths, AsrInfo, Provider } from "../lib/types";
 import DevicePicker from "./DevicePicker";
 
 const PROVIDERS: { value: Provider; label: string }[] = [
@@ -18,13 +20,29 @@ const PROVIDERS: { value: Provider; label: string }[] = [
 export default function SettingsView() {
   const [config, setConfig] = useState<AppConfig | null>(null);
   const [info, setInfo] = useState<AsrInfo | null>(null);
+  const [paths, setPaths] = useState<AppPaths | null>(null);
   const [saved, setSaved] = useState(false);
   const [error, setError] = useState("");
+  const [logError, setLogError] = useState("");
+  const [openingLogs, setOpeningLogs] = useState(false);
 
   useEffect(() => {
     getConfig().then(setConfig).catch((e) => setError(String(e)));
     asrInfo().then(setInfo).catch(() => setInfo(null));
+    appPaths().then(setPaths).catch(() => setPaths(null));
   }, []);
+
+  async function openLogs() {
+    setLogError("");
+    setOpeningLogs(true);
+    try {
+      await revealLogFolder();
+    } catch (e) {
+      setLogError(String(e));
+    } finally {
+      setOpeningLogs(false);
+    }
+  }
 
   if (error && !config) {
     return (
@@ -228,22 +246,6 @@ export default function SettingsView() {
               </div>
             </Field>
 
-            <Field label="会议存储目录">
-              <div className="flex gap-2">
-                <input
-                  value={config.storage_dir}
-                  onChange={(e) => update("storage_dir", e.target.value)}
-                  className="min-w-0 flex-1 rounded-lg border border-slate-200 px-3 py-2 font-mono text-xs outline-none focus:border-indigo-400"
-                />
-                <button
-                  onClick={pickStorageDir}
-                  className="shrink-0 rounded-lg border border-slate-200 px-3 py-2 text-xs text-slate-600 transition-colors hover:bg-slate-50"
-                >
-                  选择
-                </button>
-              </div>
-            </Field>
-
             <div className="grid grid-cols-2 gap-4">
               <Field label="摘要并发数">
                 <input
@@ -293,6 +295,76 @@ export default function SettingsView() {
           </div>
         </section>
 
+        {/* 数据与日志 */}
+        <section className="rounded-2xl border border-slate-200 bg-white p-5">
+          <h2 className="text-sm font-semibold text-slate-700">数据与日志</h2>
+          <p className="mt-1 text-xs text-slate-400">
+            程序不会上传任何内容。会议、配置、日志都在这几个位置，出问题时先看日志
+          </p>
+
+          <div className="mt-4 space-y-4">
+            <Field label="会议存储目录">
+              <div className="flex gap-2">
+                <input
+                  value={config.storage_dir}
+                  onChange={(e) => update("storage_dir", e.target.value)}
+                  className="min-w-0 flex-1 rounded-lg border border-slate-200 px-3 py-2 font-mono text-xs outline-none focus:border-indigo-400"
+                />
+                <button
+                  onClick={pickStorageDir}
+                  className="shrink-0 rounded-lg border border-slate-200 px-3 py-2 text-xs text-slate-600 transition-colors hover:bg-slate-50"
+                >
+                  选择
+                </button>
+              </div>
+              <p className="mt-1.5 text-xs text-slate-400">
+                每场会议是一个子目录。改了目录后侧栏只显示新目录里的会议（切回去会重新出现）。
+              </p>
+            </Field>
+
+            <PathRow label="安装目录" value={paths?.install_dir} hint="程序本体与 logs/" />
+            <PathRow label="配置目录" value={paths?.config_dir} hint="config.json" />
+            <PathRow label="日志目录" value={paths?.log_dir} hint="按天一个文件" />
+
+            <Field label="日志保留天数">
+              <input
+                type="number"
+                min={1}
+                max={365}
+                value={config.log_retention_days}
+                onChange={(e) =>
+                  update("log_retention_days", Number(e.target.value) || 1)
+                }
+                className="w-full rounded-lg border border-slate-200 px-3 py-2 text-sm outline-none focus:border-indigo-400"
+              />
+              <p className="mt-1.5 text-xs text-slate-400">
+                每天一个 <span className="font-mono">robin-YYYY-MM-DD.log</span>，
+                超过这个天数的自动删掉。纪要或转写失败时，这里能查到请求地址、状态码和引擎输出。
+              </p>
+            </Field>
+
+            <div className="flex items-center gap-3">
+              <button
+                onClick={openLogs}
+                disabled={openingLogs}
+                className="rounded-lg border border-slate-200 px-3 py-2 text-xs text-slate-600 transition-colors hover:bg-slate-50 disabled:opacity-50"
+              >
+                {openingLogs ? "打开中…" : "打开日志文件夹"}
+              </button>
+              {paths?.log_dir && (
+                <span className="selectable truncate font-mono text-[11px] text-slate-400">
+                  {paths.log_dir}
+                </span>
+              )}
+            </div>
+            {logError && (
+              <p className="rounded-lg bg-red-50 px-3 py-2 text-xs text-red-600">
+                打开日志文件夹失败：{logError}
+              </p>
+            )}
+          </div>
+        </section>
+
         {error && (
           <p className="rounded-lg bg-red-50 px-3 py-2 text-sm text-red-600">
             {error}
@@ -326,5 +398,30 @@ function Field({
       </span>
       {children}
     </label>
+  );
+}
+
+/** 只读的路径展示行：路径要能选中复制，所以不放进 input 里。 */
+function PathRow({
+  label,
+  value,
+  hint,
+}: {
+  label: string;
+  value?: string;
+  hint?: string;
+}) {
+  return (
+    <div className="rounded-lg border border-slate-100 bg-slate-50 px-3 py-2">
+      <div className="flex items-baseline justify-between gap-3">
+        <span className="shrink-0 text-xs font-medium text-slate-500">
+          {label}
+        </span>
+        {hint && <span className="shrink-0 text-[11px] text-slate-400">{hint}</span>}
+      </div>
+      <p className="selectable mt-1 break-all font-mono text-[11px] leading-relaxed text-slate-600">
+        {value ?? "—"}
+      </p>
+    </div>
   );
 }

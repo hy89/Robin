@@ -1,4 +1,4 @@
-import { useCallback, useEffect, useState } from "react";
+import { useCallback, useEffect, useRef, useState } from "react";
 import { listen } from "@tauri-apps/api/event";
 import { confirm, save } from "@tauri-apps/plugin-dialog";
 import {
@@ -12,6 +12,7 @@ import {
 } from "../lib/api";
 import { describeBackend, totalSecs } from "../lib/asr";
 import { formatDateTime, formatDuration, formatSeconds } from "../lib/format";
+import { useSession } from "../lib/session";
 import type { MeetingDetail } from "../lib/types";
 import TranscriptSegments from "./TranscriptSegments";
 
@@ -42,13 +43,19 @@ export default function MeetingDetailView({
   onClosed,
   onRenamed,
 }: Props) {
+  const session = useSession();
   const [detail, setDetail] = useState<MeetingDetail | null>(null);
   const [error, setError] = useState("");
+  /** 中性提示（例如「已中断」）。用红色错误样式说「你点了停止」是不对的。 */
+  const [hint, setHint] = useState("");
   const [tab, setTab] = useState<Tab>("transcript");
   const [editing, setEditing] = useState(false);
   const [draft, setDraft] = useState("");
   const [busy, setBusy] = useState<Busy>("");
-  const [copied, setCopied] = useState(false);
+  /** 刚复制的是哪一块 —— 转写和纪要各有一个复制按钮，别互相串。 */
+  const [copied, setCopied] = useState<"" | "transcript" | "summary">("");
+  /** 是不是用户自己点的「停止」——决定失败该报错还是报「已中断」。 */
+  const cancelRef = useRef(false);
   // 长转写要分块跑大模型，后端每完成一块就报一次进度。
   const [summaryProgress, setSummaryProgress] = useState<{
     stage: string;
@@ -138,12 +145,21 @@ export default function MeetingDetailView({
   async function retranscribe() {
     setBusy("transcribe");
     setError("");
+    setHint("");
+    cancelRef.current = false;
     try {
       await transcribeMeeting(directory);
       await load();
+      // 转写状态变了（未转写 → 有正文 / 未识别），侧栏得跟着刷新。
+      session.refreshHistory();
     } catch (err) {
-      setError(String(err));
+      if (cancelRef.current) {
+        setHint("已中断：本次没有重新转写，原有内容未改动");
+      } else {
+        setError(String(err));
+      }
     } finally {
+      cancelRef.current = false;
       setBusy("");
     }
   }
@@ -151,31 +167,68 @@ export default function MeetingDetailView({
   async function summarize() {
     setBusy("summary");
     setError("");
+    setHint("");
     setSummaryProgress(null);
+    cancelRef.current = false;
     try {
       await generateSummary(directory);
       await load();
+      // 生成纪要会改变 `has_summary`，但侧栏只在 historyVersion 变化时重拉列表 ——
+      // 不主动刷新的话，历史记录上那个「纪要」标签要等下次重启才出现。
+      session.refreshHistory();
     } catch (err) {
-      setError(String(err));
+      if (cancelRef.current) {
+        setHint("已中断：本次没有生成纪要，原有内容未改动");
+      } else {
+        const message = String(err);
+        setError(message);
+        // 生成纪要是「点了按钮在等」的操作，失败必须弹出来 ——
+        // 只在页面顶部留一行红字，用户很容易以为「点完了但没反应」。
+        session.notify({ kind: "error", title: "生成纪要失败", message });
+      }
     } finally {
+      cancelRef.current = false;
       setBusy("");
       setSummaryProgress(null);
     }
   }
 
+  /** 中断正在跑的转写 / 纪要。 */
+  async function cancelRunning() {
+    cancelRef.current = true;
+    await session.cancelJob();
+  }
+
   async function copyTranscript() {
     if (!detail) return;
     await navigator.clipboard.writeText(detail.transcript_text);
-    setCopied(true);
-    setTimeout(() => setCopied(false), 1500);
+    setCopied("transcript");
+    setTimeout(() => setCopied(""), 1500);
   }
 
-  async function exportMarkdown() {
+  /** 复制纪要正文。粘到飞书 / 钉钉 / 邮件里是高频操作，别让人手动框选。 */
+  async function copySummary() {
     if (!detail) return;
+    await navigator.clipboard.writeText(detail.summary_markdown);
+    setCopied("summary");
+    setTimeout(() => setCopied(""), 1500);
+  }
+
+  /** 导出格式菜单的显隐。刻意做成显式选择而不是靠保存对话框的过滤器 ——
+      对话框里切过滤器和改后缀是两步，容易导出一个后缀和内容不一致的文件。 */
+  const [showExportMenu, setShowExportMenu] = useState(false);
+  async function pickExport(format: "md" | "docx") {
+    if (!detail) return;
+    setShowExportMenu(false);
     const target = await save({
       title: "导出会议记录",
-      defaultPath: `${safeFileName(detail.title)}.md`,
-      filters: [{ name: "Markdown", extensions: ["md"] }],
+      defaultPath: `${safeFileName(detail.title)}.${format}`,
+      filters: [
+        {
+          name: format === "docx" ? "Word 文档" : "Markdown",
+          extensions: [format],
+        },
+      ],
     });
     if (!target) return;
     setBusy("export");
@@ -355,14 +408,38 @@ export default function MeetingDetailView({
           </div>
 
           <div className="flex shrink-0 gap-2">
-            <button
-              onClick={exportMarkdown}
-              disabled={busy === "export"}
-              title="导出成 Markdown 文件"
-              className="rounded-lg border border-slate-200 px-3 py-1.5 text-xs text-slate-600 transition-colors hover:bg-slate-50 disabled:opacity-50"
-            >
-              导出
-            </button>
+            <div className="relative">
+              <button
+                onClick={() => setShowExportMenu((open) => !open)}
+                disabled={busy === "export"}
+                className="rounded-lg border border-slate-200 px-3 py-1.5 text-xs text-slate-600 transition-colors hover:bg-slate-50 disabled:opacity-50"
+              >
+                {busy === "export" ? "导出中…" : "导出"}
+              </button>
+              {showExportMenu && (
+                <>
+                  {/* 透明背板：点菜单外面就当取消 */}
+                  <div
+                    className="fixed inset-0 z-10"
+                    onClick={() => setShowExportMenu(false)}
+                  />
+                  <div className="absolute right-0 top-full z-20 mt-1 w-44 overflow-hidden rounded-lg border border-slate-200 bg-white py-1 shadow-lg">
+                    <button
+                      onClick={() => pickExport("md")}
+                      className="block w-full px-3 py-1.5 text-left text-xs text-slate-600 transition-colors hover:bg-slate-50"
+                    >
+                      Markdown（.md）
+                    </button>
+                    <button
+                      onClick={() => pickExport("docx")}
+                      className="block w-full px-3 py-1.5 text-left text-xs text-slate-600 transition-colors hover:bg-slate-50"
+                    >
+                      Word 文档（.docx）
+                    </button>
+                  </div>
+                </>
+              )}
+            </div>
             <button
               onClick={reveal}
               className="rounded-lg border border-slate-200 px-3 py-1.5 text-xs text-slate-600 transition-colors hover:bg-slate-50"
@@ -396,7 +473,15 @@ export default function MeetingDetailView({
                 onClick={copyTranscript}
                 className="rounded-lg border border-slate-200 px-3 py-1.5 text-xs text-slate-600 transition-colors hover:bg-slate-50"
               >
-                {copied ? "已复制" : "复制全文"}
+                {copied === "transcript" ? "已复制" : "复制全文"}
+              </button>
+            )}
+            {tab === "summary" && detail.summary_markdown.trim() && (
+              <button
+                onClick={copySummary}
+                className="rounded-lg border border-slate-200 px-3 py-1.5 text-xs text-slate-600 transition-colors hover:bg-slate-50"
+              >
+                {copied === "summary" ? "已复制" : "复制纪要"}
               </button>
             )}
             {tab === "transcript" ? (
@@ -414,7 +499,9 @@ export default function MeetingDetailView({
                 disabled={busy === "summary" || detail.segments.length === 0}
                 title={
                   detail.segments.length === 0
-                    ? "先转写才能生成纪要"
+                    ? detail.transcribed
+                      ? "这段录音没有识别到文字，无法生成纪要"
+                      : "先转写才能生成纪要"
                     : undefined
                 }
                 className="flex items-center gap-1.5 rounded-lg bg-indigo-600 px-3 py-1.5 text-xs font-medium text-white transition-colors hover:bg-indigo-700 disabled:cursor-not-allowed disabled:bg-slate-300"
@@ -437,11 +524,27 @@ export default function MeetingDetailView({
         </p>
       )}
 
+      {hint && (
+        <p className="border-b border-amber-100 bg-amber-50 px-6 py-2 text-xs text-amber-700">
+          {hint}
+        </p>
+      )}
+
       <div className="relative min-h-0 flex-1">
         <div className="h-full overflow-y-auto p-6">
           {tab === "transcript" ? (
             detail.segments.length > 0 ? (
               <TranscriptSegments segments={detail.segments} />
+            ) : detail.transcribed ? (
+              // 转写跑完了但一个字都没识别出来 —— 和「还没转写」是两件事，
+              // 混成一句会让用户以为转写根本没执行。
+              <EmptyState
+                text="这段录音没有识别到文字"
+                hint="转写已经执行完了，只是没有识别出任何内容。可能是录音里没有语音，或音量太低。"
+                actionLabel="重新转写"
+                onAction={retranscribe}
+                disabled={busy === "transcribe"}
+              />
             ) : (
               <EmptyState
                 text="这场会议还没有转写结果"
@@ -494,6 +597,13 @@ export default function MeetingDetailView({
                   <div className="h-full w-1/3 animate-pulse rounded-full bg-indigo-400" />
                 )}
               </div>
+              {/* 转写可能几分钟、纪要可能几十秒，用户得能反悔。 */}
+              <button
+                onClick={cancelRunning}
+                className="rounded-lg border border-slate-300 px-4 py-1.5 text-xs text-slate-600 transition-colors hover:border-red-200 hover:bg-red-50 hover:text-red-600"
+              >
+                停止
+              </button>
             </div>
           </div>
         )}

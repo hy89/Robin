@@ -88,6 +88,9 @@ pub struct AppConfig {
     /// 相邻摘要请求之间的最小间隔（毫秒），用于遵守接口 RPM 限制（默认 300）。
     #[serde(default = "default_summary_interval_ms")]
     pub summary_interval_ms: u64,
+    /// 运行日志保留天数（默认 7）。日志落在安装目录下的 `logs/`。
+    #[serde(default = "default_log_retention_days")]
+    pub log_retention_days: u64,
 }
 
 pub fn default_summary_concurrency() -> usize {
@@ -96,6 +99,10 @@ pub fn default_summary_concurrency() -> usize {
 
 pub fn default_summary_interval_ms() -> u64 {
     300
+}
+
+pub fn default_log_retention_days() -> u64 {
+    7
 }
 
 pub fn default_asr_backend() -> String {
@@ -138,6 +145,7 @@ impl Default for AppConfig {
             capture_system: default_capture_system(),
             summary_concurrency: default_summary_concurrency(),
             summary_interval_ms: default_summary_interval_ms(),
+            log_retention_days: default_log_retention_days(),
         }
     }
 }
@@ -201,6 +209,7 @@ mod tests {
         let config = AppConfig::default();
         assert_eq!(config.summary_concurrency, 3);
         assert_eq!(config.summary_interval_ms, 300);
+        assert_eq!(config.log_retention_days, 7);
         assert_eq!(config.asr_backend, "auto");
         assert_eq!(config.mic_device, None);
         assert_eq!(config.system_device, None);
@@ -246,6 +255,7 @@ mod tests {
         let parsed: AppConfig = serde_json::from_str(legacy).unwrap();
         assert_eq!(parsed.summary_concurrency, 3);
         assert_eq!(parsed.summary_interval_ms, 300);
+        assert_eq!(parsed.log_retention_days, 7);
         assert_eq!(parsed.asr_backend, "auto");
         assert_eq!(parsed.mic_device, None);
         assert_eq!(parsed.system_device, None);

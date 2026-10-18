@@ -9,10 +9,12 @@ use anyhow::{anyhow, Context, Result};
 use serde::{Deserialize, Serialize};
 use std::{
     path::{Path, PathBuf},
-    process::Command,
+    process::{Command, Stdio},
     sync::Mutex,
     time::Instant,
 };
+
+use crate::logging;
 
 /// 一个转写分段（对应 SRT 的一条）。
 #[derive(Debug, Clone, Serialize)]
@@ -203,21 +205,43 @@ impl AsrRunner {
                 self.executable.display()
             ));
         }
+        logging::info(format!(
+            "转写开始：音频={} 模型={} 后端设置={}",
+            audio.display(),
+            self.model.display(),
+            self.backend
+        ));
         // 计时把「挨个试后端」的开销也算进去 —— 用户看到的「转写耗时」
         // 就是从点下按钮到出结果的全部等待时间。
         let started = Instant::now();
-        let (transcript, backend, device) = match self.backend.as_str() {
+        let outcome = match self.backend.as_str() {
             "cpu" => self.run_one(Backend::Cpu, &candidates, audio),
             "vulkan" => self.run_one(Backend::Vulkan, &candidates, audio),
             "cuda" => self.run_one(Backend::Cuda, &candidates, audio),
             _ => self.transcribe_auto(&candidates, audio),
-        }?;
+        };
+        let secs = started.elapsed().as_secs_f64();
+        match &outcome {
+            Ok((transcript, backend, device)) => logging::info(format!(
+                "转写完成：后端={}{} 分段={} 耗时={secs:.1}s",
+                backend.label(),
+                device
+                    .as_deref()
+                    .map(|name| format!(" · {name}"))
+                    .unwrap_or_default(),
+                transcript.segments.len(),
+            )),
+            Err(error) => logging::error(format!(
+                "转写失败（耗时 {secs:.1}s）：{error:#}"
+            )),
+        }
+        let (transcript, backend, device) = outcome?;
         Ok((
             transcript,
             RunInfo {
                 backend,
                 device,
-                secs: started.elapsed().as_secs_f64(),
+                secs,
             },
         ))
     }
@@ -264,12 +288,23 @@ impl AsrRunner {
         }
         let mut last_error: Option<anyhow::Error> = None;
         for (backend, executable) in candidates {
+            // 用户已经按了「停止」就别再换下一个后端试了 —— 那只会让「已中断」
+            // 变成一个还在跑的新任务。
+            if crate::cancel::is_cancelled() {
+                return Err(anyhow!(crate::cancel::CANCELLED_MESSAGE));
+            }
             match self.run(*backend, executable, audio) {
                 Ok((transcript, device)) => {
                     *AUTO_BACKEND.lock().unwrap() = Some((*backend, executable.clone()));
                     return Ok((transcript, *backend, device));
                 }
-                Err(error) => last_error = Some(error),
+                Err(error) => {
+                    // 取消导致的「失败」不是后端不可用，别拿它去试下一个。
+                    if crate::cancel::is_cancelled() {
+                        return Err(anyhow!(crate::cancel::CANCELLED_MESSAGE));
+                    }
+                    last_error = Some(error);
+                }
             }
         }
         Err(last_error.unwrap_or_else(|| anyhow!("FunASR 转写失败：没有可用的后端")))
@@ -306,9 +341,38 @@ impl AsrRunner {
             command.args(["--backend", arg]);
         }
         hide_console_window(&mut command);
-        let output = command.output().context("启动 FunASR runtime 失败")?;
+        // 命令行与 stderr 都记下来：排查「这台机器到底试了哪个后端、引擎说了什么」
+        // 全靠它们，而打包后 stderr 没有任何人看得到。
+        logging::info(format!(
+            "调用 ASR 引擎（{}）：{}",
+            backend.label(),
+            describe_command(&command)
+        ));
+        let child = command
+            .stdin(Stdio::null())
+            .stdout(Stdio::piped())
+            .stderr(Stdio::piped())
+            .spawn()
+            .context("启动 FunASR runtime 失败")?;
+        // 登记 PID：用户点「停止」时要按它把引擎杀掉 ——
+        // `wait_with_output` 会一直等到子进程自己退出，光把 future 丢掉
+        // 是停不下一个正在推理的 exe 的。
+        crate::cancel::register_child(child.id());
+        let output = child.wait_with_output();
+        crate::cancel::clear_child();
+        let output = output.context("等待 FunASR 进程失败")?;
+
         let stderr = String::from_utf8_lossy(&output.stderr).to_string();
+        // 被中断时进程是被强杀的，退出码必然非零 —— 先判取消，别把它报成「转写失败」。
+        if crate::cancel::is_cancelled() {
+            logging::warn(format!("转写被用户中断（{}）", backend.label()));
+            return Err(anyhow!(crate::cancel::CANCELLED_MESSAGE));
+        }
         if !output.status.success() {
+            logging::error(format!(
+                "ASR 引擎退出码非零（{}）：{stderr}",
+                backend.label()
+            ));
             return Err(anyhow!(
                 "FunASR 转写失败（{}）：{}",
                 backend.label(),
@@ -316,7 +380,33 @@ impl AsrRunner {
             ));
         }
         let srt = String::from_utf8(output.stdout).context("FunASR 输出不是 UTF-8")?;
+        // **成功时不落 stderr。**
+        //
+        // 实测一次 258 段的转写，stderr 有 **50611 字符** —— 每个 VAD 分段都打一遍
+        // `[sensevoice] building graph … allocating graph … compute complete`，
+        // 对排查没有任何增量价值，却能把日志冲爆（一天下来几十 MB）。
+        //
+        // 用户真正需要知道的「用了哪个引擎、哪块卡」已经由 `RunInfo` 带出来，
+        // 落在「转写完成：后端=Vulkan · NVIDIA GeForce GTX 1060」那一行里了。
+        // 完整 stderr 只在**失败**时记（见上面的 error 分支）—— 那时它才是关键证据。
         Ok((parse_srt(&srt), parse_device(&stderr)))
+    }
+}
+
+/// 把 `Command` 还原成一行可读的命令行，写进日志用。
+///
+/// 刻意**不加引号**：路径里有没有空格、参数到底传了什么，原样记下来最好排查。
+fn describe_command(command: &Command) -> String {
+    let program = command.get_program().to_string_lossy().to_string();
+    let args = command
+        .get_args()
+        .map(|arg| arg.to_string_lossy().to_string())
+        .collect::<Vec<_>>()
+        .join(" ");
+    if args.is_empty() {
+        program
+    } else {
+        format!("{program} {args}")
     }
 }
 
@@ -708,5 +798,32 @@ mod tests {
         let segments = parse_markdown(markdown);
         assert_eq!(segments.len(), 1);
         assert_eq!(segments[0].text, "正文");
+    }
+
+    /// 日志里要能看出「到底把什么参数传给了引擎」。
+    #[test]
+    fn describe_command_keeps_program_and_every_argument() {
+        let mut command = Command::new("C:/pkg/llama-funasr-sensevoice.exe");
+        command.args(["-m", "C:/pkg/models/sensevoice.gguf", "-a", "C:/临时/录音.wav"]);
+        command.args(["--srt", "--vad", "C:/pkg/models/fsmn-vad.gguf"]);
+        command.args(["--backend", "vulkan"]);
+
+        let described = describe_command(&command);
+        assert!(described.starts_with("C:/pkg/llama-funasr-sensevoice.exe"));
+        assert!(described.contains("--backend vulkan"));
+        // 参数顺序要保持，否则看不出引擎实际收到的调用长什么样
+        assert_eq!(
+            described,
+            "C:/pkg/llama-funasr-sensevoice.exe -m C:/pkg/models/sensevoice.gguf \
+             -a C:/临时/录音.wav --srt --vad C:/pkg/models/fsmn-vad.gguf --backend vulkan"
+        );
+    }
+
+    #[test]
+    fn describe_command_without_arguments_is_just_the_program() {
+        assert_eq!(
+            describe_command(&Command::new("C:/pkg/engine.exe")),
+            "C:/pkg/engine.exe"
+        );
     }
 }

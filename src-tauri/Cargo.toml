@@ -33,6 +33,7 @@ rusqlite = { version = "0.40.2", features = ["bundled"] }
 # 只用来把 MP4 / M4A 这类 FunASR 读不了的容器解成 WAV，因此关掉默认格式，
 # 只留 ISO BMFF（mp4/m4a/m4s）+ AAC 解码 + PCM 回退，避免白背一堆解码器。
 symphonia = { version = "0.6", default-features = false, features = ["isomp4", "aac", "pcm"] }
+docx-rs = { version = "0.4.22", default-features = false }
 
 [features]
 # 生产构建必须开这个 feature，否则 tauri 认为自己在 dev 模式，

@@ -1,6 +1,6 @@
 {
   "$schema": "https://schema.tauri.app/config/2",
-  "productName": "Robin (Universal)",
+  "productName": "Robin",
   "identifier": "com.robin.desktop.universal",
   "bundle": {
     "externalBin": [

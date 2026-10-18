@@ -21,6 +21,7 @@ const PHASE_LABEL: Record<Exclude<JobPhase, "idle">, string> = {
   transcribing: "转写中",
   summarizing: "生成纪要中",
   done: "转写完成",
+  cancelled: "已中断",
   error: "出错了",
 };
 
@@ -32,13 +33,16 @@ function JobStatus({ onOpenMeeting }: { onOpenMeeting: (directory: string) => vo
   const isLive = session.phase === "recording" || session.phase === "paused";
   const isError = session.phase === "error";
   const isDone = session.phase === "done";
+  const isCancelled = session.phase === "cancelled";
   const directory = session.meetingDirectory;
 
   const tone = isError
     ? { box: "bg-red-50", text: "text-red-700" }
     : isDone
       ? { box: "bg-emerald-50", text: "text-emerald-700" }
-      : { box: "bg-indigo-50", text: "text-indigo-700" };
+      : isCancelled
+        ? { box: "bg-amber-50", text: "text-amber-700" }
+        : { box: "bg-indigo-50", text: "text-indigo-700" };
 
   const content = (
     <>
@@ -67,6 +71,20 @@ function JobStatus({ onOpenMeeting }: { onOpenMeeting: (directory: string) => vo
           </svg>
         ) : isError ? (
           <span className="h-2 w-2 shrink-0 rounded-full bg-red-500" />
+        ) : isCancelled ? (
+          <svg
+            width="14"
+            height="14"
+            viewBox="0 0 24 24"
+            fill="none"
+            stroke="currentColor"
+            strokeWidth="2.4"
+            strokeLinecap="round"
+            strokeLinejoin="round"
+            className="shrink-0 text-amber-600"
+          >
+            <path d="M7 7h10v10H7z" />
+          </svg>
         ) : (
           <span className="h-3 w-3 shrink-0 animate-spin rounded-full border-2 border-indigo-200 border-t-indigo-600" />
         )}
@@ -79,9 +97,13 @@ function JobStatus({ onOpenMeeting }: { onOpenMeeting: (directory: string) => vo
           </span>
         )}
       </div>
-      {isDone && (
-        <span className="mt-0.5 block text-[11px] text-emerald-600/80">
-          {session.totalSecs != null
+      {(isDone || isCancelled) && (
+        <span
+          className={`mt-0.5 block text-[11px] ${
+            isCancelled ? "text-amber-600/80" : "text-emerald-600/80"
+          }`}
+        >
+          {isDone && session.totalSecs != null
             ? `耗时 ${formatSeconds(session.totalSecs)} · `
             : ""}
           {directory ? "点击查看结果" : "已完成"}
@@ -91,7 +113,7 @@ function JobStatus({ onOpenMeeting }: { onOpenMeeting: (directory: string) => vo
   );
 
   const className = `w-full rounded-lg px-3 py-2 text-left ${tone.box}`;
-  if (isDone && directory) {
+  if ((isDone || isCancelled) && directory) {
     return (
       <div className="mx-2 mb-2">
         <button
@@ -208,22 +230,43 @@ function MeetingList({
                         </span>
                       )}
                     </span>
-                    <span className="mt-0.5 flex items-center gap-1 text-[11px] text-slate-400">
+                    {/* 这一行里的每一项都别折行：一旦某个标签换行，条目的高度就跟
+                        别的条目不一样了，列表看起来会参差不齐。 */}
+                    <span className="mt-0.5 flex items-center gap-1 whitespace-nowrap text-[11px] text-slate-400">
                       <SourceTag imported={meeting.imported} />
                       <span>{formatMeetingTime(meeting.created_at)}</span>
                       {meeting.duration_secs > 0 && (
                         <>
                           <span className="text-slate-300">·</span>
-                          <span className="font-mono">
+                          <span className="shrink-0 font-mono">
                             {formatDuration(meeting.duration_secs)}
                           </span>
                         </>
                       )}
-                      {!meeting.has_transcript && (
+                      {/*
+                        两种「没内容」必须分开说：
+                        - 没转过 / 被中断 → 未转写（这件事还没做）
+                        - 转过了但这段录音里没语音 → 未识别（做完了，只是没有文字）
+                        混成一句会让用户以为转写根本没跑。
+                        标签刻意取最短的「未识别」：侧栏这一行还要塞来源、时间、时长，
+                        长一点就会换行，条目高度就不齐了。
+                      */}
+                      {!meeting.transcribed ? (
                         <>
                           <span className="text-slate-300">·</span>
-                          <span className="text-amber-500">未转写</span>
+                          <span className="shrink-0 whitespace-nowrap text-amber-500">
+                            未转写
+                          </span>
                         </>
+                      ) : (
+                        !meeting.has_transcript && (
+                          <>
+                            <span className="text-slate-300">·</span>
+                            <span className="shrink-0 whitespace-nowrap text-slate-500">
+                              未识别
+                            </span>
+                          </>
+                        )
                       )}
                     </span>
                     {searching && meeting.excerpt && (
@@ -250,7 +293,7 @@ export default function Sidebar({
   onSelectMeeting,
 }: Props) {
   return (
-    <aside className="flex w-56 shrink-0 flex-col border-r border-slate-200 bg-white">
+    <aside className="flex w-64 shrink-0 flex-col border-r border-slate-200 bg-white">
       <div className="p-2">
         <button
           onClick={onNewRecording}

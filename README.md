@@ -94,6 +94,11 @@ npm run build:universal  # 通用版：内置 CPU + Vulkan，运行期自动挑
 
 `cpu` / `vulkan` 两个单变体包保留着，用于排查问题（确认某台机器到底是哪个后端出问题），日常分发不必用。
 
+> **命名**：通用版就是默认产品，`productName` 直接叫 `Robin`（安装包是 `Robin_0.1.0_x64-setup.exe`）；
+> 只有特定版本才带括号后缀（`Robin (CUDA)` / `Robin (Vulkan)`）。
+> 各变体的 `identifier` 仍然独立（`com.robin.desktop.universal` 等）——
+> 它决定配置与历史数据落在哪个目录，装不同变体互不干扰。
+
 | 变体 | 内置引擎 | 需要的源文件（`vendor/runtime/funasr/`） |
 |---|---|---|
 | cpu | CPU | `llama-funasr-sensevoice.exe` |
@@ -163,7 +168,7 @@ CPU 106 秒、Vulkan 21 秒（约 5 倍）。`npm run stage:cuda` 也会把这�
 
 ### 安装目录必须全 ASCII
 
-`productName` 是 **ASCII** 的（`Robin` / `Robin (Vulkan)` / `Robin (CUDA)` / `Robin (Universal)`），
+`productName` 是 **ASCII** 的（通用版就叫 `Robin`；只有特定版本带后缀：`Robin (Vulkan)` / `Robin (CUDA)`），
 安装包默认装到 `%LOCALAPPDATA%\Robin`。
 
 **原因**：NSIS 的默认安装目录是 `<base>\${productName}`。中文目录名（`...\知更鸟\`）传给
@@ -254,6 +259,34 @@ grep -qa "index-" target/release/robin.exe && echo "已内嵌前端 ✅" || echo
 
 ---
 
+## 导出：Markdown 与 Word
+
+会议详情页点「导出」，菜单里选格式：
+
+| 格式 | 后缀 | 适合 |
+|---|---|---|
+| Markdown | `.md` | 粘到笔记 / 聊天工具，或进 Git |
+| Word | `.docx` | 发给别人、存档、打印 |
+
+两边内容逐节对应：**标题 → 元信息 → 会议纪要 → 转写全文**。元信息行由
+`history::export_meta()` 统一提供，不会出现「Markdown 导出了这项、Word 没导出」。
+
+实现要点（改这块前先读）：
+
+- 格式由**目标路径的扩展名**决定（`export::export`），后端只认路径、不认前端的按钮
+- Word 版用 `docx-rs`（`--no-default-features`，不拉 image 特性）
+- 样式用 Word 内置的 `Heading 1` / `Heading 2`，导航窗格才认得出层级；
+  中文字体单独指定 `eastAsia="微软雅黑"`，否则汉字会掉回默认宋体
+- **每开一篇列表都发一套独立编号** —— 共用一份 numbering 的话，
+  「待办事项」的 1、2 和「待确认事项」的 1 会被连成 1、2、3
+- 只解析纪要用得上的 markdown 形态（`#`～`###`、`-`/`*`、`1.`、`**加粗**`）；
+  纪要格式是我们自己的提示词规定的，手刻通用渲染器不划算
+
+> 认不出的后缀一律按 Markdown 导出 —— 用户把文件命名成 `.txt` 时，
+> 拿到一份可读的纯文本比拿到一个打不开的二进制更合理。
+
+---
+
 ## 功能自检（无头，不依赖界面）
 
 录音链路有个独立的命令行探针，会真实打开音频设备、录一段、校验产物：
@@ -325,8 +358,38 @@ cargo run --example asr_probe -- target/release 某个.wav cpu      # 指定后�
 单元测试：
 
 ```bash
-cd src-tauri && cargo test --lib     # 上一轮 101 个，本轮新增 10 个（未实跑，见 docs/2026-10-15-改动清单与待办.md）
+cd src-tauri && cargo test --lib     # 当前 147 个（含日志脱敏、取消、转写状态、DOCX 导出等）
 ```
+
+---
+
+## 出问题时先看日志
+
+GUI 进程的 stderr 没人看得到，所以**所有排查信息都落盘**到
+`<安装目录>\logs\robin-YYYY-MM-DD.log`（设置页「数据与日志 → 打开日志文件夹」）。
+
+日志里能找到：
+
+- **ASR**：调用引擎的完整命令行、实际选中的后端与设备、耗时
+  （引擎 stderr **只在失败时**记 —— 成功时它是几万字符的进度噪音，没有任何排查价值）
+- **纪要**：最终请求 URL、模型名、HTTP 状态码、`finish_reason`、响应体前 1500 字符、
+  模型正文开头 200 字符、耗时；API Key 已脱敏
+- 音频预处理（MP4/M4A 解码成 WAV）、导入来源、启动信息
+
+> 日志只记**能回答一个具体排查问题**的东西。ASR 引擎一次转写的 stderr 能有 5 万字符
+> （每个分段都打一遍 `building graph`），记下来只会把真正有用的那几行淹掉。
+
+「纪要生成失败」这类错误会**弹窗**，弹窗里只显示**一句人话**
+（网络错误 / 无权限 / 找不到接口 / 限流 / 服务端出错 / 超时…），
+按钮直接打开**当前这个日志文件** —— 不会像以前那样把整段响应体糊在桌面上，
+也不会只在页面上留一行容易被错过的黄字。
+
+> 转写和生成纪要都能随时**停止**：录音页处理中、会议详情页的「重新转写」「生成纪要」
+> 都有停止按钮。中断后按「已中断」处理，不会把会议判成失败，已有内容也不会被覆盖。
+
+> 纪要页有「**复制纪要**」按钮（转写页对应「复制全文」），粘到飞书 / 钉钉 / 邮件里不用手动框选。
+> 纪要生成时 `temperature` 固定为 0：同一份转写重复生成的结果应当一致。
+> 万一模型回了「全是无」的空壳（转写 ≥ 1000 字符而纪要 < 80 字符），会自动重试一次。
 
 ---
 
@@ -334,13 +397,17 @@ cd src-tauri && cargo test --lib     # 上一轮 101 个，本轮新增 10 个�
 
 | 内容 | 位置 |
 |---|---|
-| 配置文件 | `%APPDATA%\com.robin.desktop\config.json`（设置页保存后生成） |
-| 会议历史索引 | `%APPDATA%\com.robin.desktop\history.db`（SQLite，可从会议目录重建） |
+| 配置文件 | `%APPDATA%\com.robin.desktop.universal\config.json`（设置页保存后生成） |
+| 会议历史索引 | `%APPDATA%\com.robin.desktop.universal\history.db`（SQLite，可从会议目录重建） |
+| 运行日志 | **`<安装目录>\logs\robin-YYYY-MM-DD.log`** —— 按天一个文件，默认保留 7 天 |
 | 会议目录 | **`<安装目录>\Meetings\<名字>\`** —— 默认就在装程序的地方（设置页可改） |
+
+> 这几个位置在界面上都能看到：**设置 → 数据与日志**，那里还有「打开日志文件夹」按钮。
 
 > 会议目录默认放在**安装目录下的 `Meetings`**（不是 `%APPDATA%`）：用户一眼能找到录音，
 > 而且安装目录是 ASCII 的，路径不会带中文。装到只读位置（比如手动改成 `C:\Program Files`）
-> 时创建会失败，这时自动退回 `%APPDATA%\com.robin.desktop\Meetings`。
+> 时创建会失败，这时自动退回 `%APPDATA%\com.robin.desktop.universal\Meetings`。
+> 日志目录同理退回 `%APPDATA%\com.robin.desktop.universal\logs`。
 > 老版本配置里已经写死了旧的 `storage_dir`，升级后不会自动搬 —— 想搬就在设置页改一下。
 
 一个会议目录里：
@@ -360,6 +427,10 @@ cd src-tauri && cargo test --lib     # 上一轮 101 个，本轮新增 10 个�
 
 > 导入时落盘用的扩展名按**识别出的真实容器**取，不跟着用户给的扩展名走 ——
 > 把 `xxx.m4s` 改名成 `xxx.mp3` 再导入，归档里存的是 `source.m4a`，不再留一个撒谎的后缀。
+
+> **「未转写」和「未识别」是两回事**：前者是还没跑过（或被中断），
+> 后者是跑完了但这段录音里没有语音。侧栏分别显示「未转写」（琥珀色）和
+> 「未识别」（灰色），详情页也各有各的空状态文案。
 
 > 同时录系统声音时会先各写一份 `microphone.wav` / `system.wav`，停止后混音成 `recording.wav`
 > 并删除中间文件。
@@ -401,6 +472,7 @@ Robin/
 │   │                                              转写与纪要两个 tab、重新转写、生成纪要）
 │   │                          TranscriptSegments（转写分段渲染）
 │   │                          DevicePicker / AudioLevelMeter / TitleBar
+│   │                          NoticeDialog（异常弹窗，带「打开日志文件夹」）
 │   └── lib/                   session.tsx（任务中枢）/ api.ts（命令封装）/ types.ts / format.ts
 ├── public/icon.svg            应用图标母版（也是网页 favicon，被 index.html 引用）
 ├── src-tauri/                 Rust 后端
@@ -413,6 +485,9 @@ Robin/
 │   │   ├── asr.rs             调 llama-funasr-sensevoice，解析 SRT；auto 模式挑后端
 │   │   ├── summary.rs         会议纪要（map-reduce 分块 + 并发限速）
 │   │   ├── config.rs          配置读写
+│   │   ├── logging.rs         运行日志（安装目录 logs/，按天轮转，密钥脱敏）
+│   │   ├── cancel.rs          长任务中断（ASR 杀子进程 / 纪要丢 future）
+│   │   ├── export.rs          会议导出（Markdown / DOCX）
 │   │   └── session.rs         会议目录（每场一个文件夹）
 │   ├── examples/
 │   │   ├── record_probe.rs    无头录音自检探针
@@ -468,7 +543,8 @@ Robin/
   AAC-LC 与 HE-AAC(SBR) 都支持（HE-AAC 走核心层，采样率减半、高频有损，对转写够用）。
   **Ogg / 裸 AAC(ADTS) 暂不支持**，会给出明确提示让你先转码；另外 FunASR 只认这三种容器，
   所以扩展名写错也不影响 —— 一律按文件头判断。
-- 导出目前只有 Markdown（`导出` 按钮），没有 PDF。
+- 导出支持 Markdown 与 Word（`.docx`）—— 会议详情页「导出」按钮里选；
+  两者内容逐节对应（标题 / 元信息 / 会议纪要 / 转写全文）。没有 PDF。
 - **导入外部音频会把文件拷进会议目录**（归档要自包含），大文件会多占一份空间；拷贝期间没有进度条。
 - **换存储目录后，旧目录里的会议不再显示**（切回原目录会重新出现）。
 - 会议列表只在启动时、以及每次录音 / 导入 / 改名 / 删除后重建索引；在资源管理器里手工新建的

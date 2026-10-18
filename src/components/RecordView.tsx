@@ -83,6 +83,8 @@ export default function RecordView({ onOpenSettings, onOpenMeeting }: Props) {
   const isLive = isRecording || isPaused;
   const isProcessing =
     phase === "saving" || phase === "transcribing" || phase === "summarizing";
+  /** 任务已经收尾（正常结束或被用户中断），两种都要给「查看结果 / 再来一场」。 */
+  const isFinished = phase === "done" || phase === "cancelled";
   const ready = Boolean(info?.executable_exists && info?.model_exists);
   const stages = stagesFor(session.summaryPlanned);
   const currentStage = stageIndex(phase, session.summaryPlanned);
@@ -167,6 +169,14 @@ export default function RecordView({ onOpenSettings, onOpenMeeting }: Props) {
               <p className="text-xs text-slate-400">
                 可以切换到其他页面，任务不会中断
               </p>
+              {/* 保存 / 转写 / 纪要都可能跑很久，用户得有个退路。
+                  中断后按「已中断」处理，不会把这场会议判成失败。 */}
+              <button
+                onClick={session.cancelJob}
+                className="rounded-xl border border-slate-300 px-4 py-2 text-xs text-slate-600 transition-colors hover:border-red-200 hover:bg-red-50 hover:text-red-600"
+              >
+                停止
+              </button>
             </div>
           )}
 
@@ -189,18 +199,24 @@ export default function RecordView({ onOpenSettings, onOpenMeeting }: Props) {
 
               <div className="text-center">
                 <h2 className="text-lg font-semibold text-slate-800">
-                  {phase === "done" ? "转写完成" : "开始记录会议"}
+                  {phase === "done"
+                    ? "转写完成"
+                    : phase === "cancelled"
+                      ? "已中断"
+                      : "开始记录会议"}
                 </h2>
                 <p className="mt-1 text-sm text-slate-500">
                   {phase === "done"
                     ? "录音和转写都已归档到会议历史"
-                    : "本地 FunASR 识别，音频不会上传到任何服务器"}
+                    : phase === "cancelled"
+                      ? "任务被中断，已有内容仍然保留在会议历史里"
+                      : "本地 FunASR 识别，音频不会上传到任何服务器"}
                 </p>
               </div>
 
               {/* 这一轮到底跑在哪块卡上、各花了多久 —— 设置里填的是「自动」，
-                  不显示出来用户就只能猜。 */}
-              {phase === "done" && session.lastRun && (
+                  不显示出来用户就只能猜。中断时可能根本没跑到转写，所以要有 lastRun 才显示。 */}
+              {isFinished && session.lastRun && (
                 <div className="w-full rounded-xl border border-slate-200 bg-slate-50 px-4 py-3 text-xs text-slate-500">
                   {/* 设备名很长（`Vulkan · NVIDIA GeForce GTX 1060`），
                       和标签挤一行会被截断，所以标签一行、值一行。 */}
@@ -233,7 +249,7 @@ export default function RecordView({ onOpenSettings, onOpenMeeting }: Props) {
                 </div>
               )}
 
-              {phase === "done" ? (
+              {isFinished ? (
                 <div className="flex w-full gap-3">
                   <button
                     onClick={() =>

@@ -2,7 +2,10 @@
 
 > **给在本仓库根目录下新开的会话读的。**
 > 先读这一份，就能知道做到哪了、还剩什么、有哪些坑不能再踩。
-> 最后更新：2026-10-16（第三轮：Rust 测试补跑 **110/110 通过**、安装包重打为 `Robin*`、补上 FunASR CUDA 架构限制的官方出处）
+> 最后更新：2026-10-17（第四轮：**修导入模式不自动生成纪要**、**运行日志落盘 + 失败弹窗**、
+> 通用版 `productName` 去掉 `(Universal)` 后缀、纪要请求加固；
+> 第五轮：**手动生成纪要后侧栏不刷新**、**纪要错误归类 + 打开日志文件**、
+> **转写/纪要可中断**、**区分「未转写」与「未识别到人声」**）
 >
 > 本文件**不写本机绝对路径** —— 仓库会被拷到别的机器上开发。
 > 凡是外部依赖，一律给获取方式（仓库地址 / 下载页），不给本地位置。
@@ -57,13 +60,22 @@ ASR 用 **FunASR / SenseVoiceSmall 的 llama.cpp + GGUF 版**，随包分发，�
 | **耗时 + 实际后端可追溯** | ✅ `metadata.json` 记 `transcribe_secs` / `summary_secs` / `asr_backend` / `asr_device`；详情页与导出都显示 |
 | **生成中的明显样式** | ✅ 详情页转写/纪要改成盖住内容区的遮罩（大 spinner + 进度条），不再是 tab 后面一行小字 |
 | **后端文案消歧 + CUDA 实测** | ✅ 下拉框改成「自动（优先独显，其次核显，最后 CPU）」；实测 CUDA 版在 GTX 1060 上**不可用**（见 §7.2） |
+| **导入模式自动纪要** | ✅ 修掉（导入流程压根没调 `generateSummary`，见 §4.9） |
+| **运行日志 + 失败弹窗** | ✅ `logs/robin-YYYY-MM-DD.log`，按天轮转保留 7 天；纪要失败弹窗（见 §4.11、`docs/TODO.md` 第 1 条） |
+| **纪要请求加固** | ✅ 空正文报错、补 `max_tokens`、加超时、兼容数组形态（见 §4.10） |
+| **通用版命名** | ✅ `productName` 从 `Robin (Universal)` 改成 `Robin`；CUDA / Vulkan 仍带后缀 |
+| **手动纪要刷新侧栏** | ✅ 详情页生成纪要 / 重新转写成功后调 `refreshHistory()`（见 §4.12） |
+| **错误提示精简 + 打开日志文件** | ✅ 后端归类成一句人话；`open_log_file` 直接打开当前日志文件（见 §4.13） |
+| **转写 / 纪要可中断** | ✅ `cancel.rs`：ASR 按 PID 杀进程、纪要丢 future；`JobPhase = "cancelled"`（见 §4.14） |
+| **未转写 vs 未识别** | ✅ 索引加 `transcribed`，`SCHEMA_VERSION` 3 → 4（见 §4.15） |
+| **导出 DOCX** | ✅ `export.rs`：按目标路径扩展名分流，Markdown 与 Word 内容逐节对应（见 §4.19） |
 
-**当前质量基线**（2026-10-16 在装有 Rust 1.99 + MSVC 的机器上**实测**）：
+**当前质量基线**（2026-10-17 在装有 Rust 1.99 + MSVC 的机器上**实测**）：
 
-- `cargo test --lib` → **112 passed / 0 failed**（0.4s）
+- `cargo test --lib` → **147 passed / 0 failed**（0.5s）
 - `cargo check --all-targets` → **0 warning / 0 error** ✅
 - `npx tsc --noEmit` → 无错 ✅
-- `npm run build` → 通过（JS 282.4 KB / CSS 25.2 KB）✅
+- `npm run build` → 通过（JS 291.5 KB / CSS 26.3 KB）✅
 - 引擎真机实测（CPU 106.1s / Vulkan 21.1s / CUDA 失败）✅
 - ⚠️ **GUI 手动走一遍没做**（录音 → 转写 → 生成中遮罩 → 耗时显示）：代码层过了测试与 tsc，但没人实际点过
 
@@ -164,9 +176,130 @@ FunASR **只认 wav / mp3 / flac**。用户手上常是改过后缀的 MP4 容�
   `resources/cuda/*` 映射**只能放在 `tauri.cuda.conf.json`**，放基座会让 cpu/vulkan 构建直接失败。
   同理新增的 `resources/meta/*` 映射依赖 staging 先写出 `meta/asr-engines.json`。
 
+### 4.9 转写之后的收尾必须只有一份实现
+
+**真出过 bug**：`session.tsx` 里录音（`runTranscription`）和导入（`importAudio`）是两条独立流程，
+导入那条**压根没调 `generateSummary`**，还硬编码了 `setSummaryPlanned(false)` ——
+于是「自动生成纪要」在导入模式下静默失效（没纪要、没标签、流程条少一格），
+而录音模式一切正常，很难联想到是两条流程走了不同的代码。
+
+现在抽出了 `runSummaryStep()` + `summaryIsPlanned()`，两条路径共用。
+**以后再加「转写后要做什么」的事，只改这一处。**
+
+### 4.10 纪要请求的四个静默失败点（都修了，改这块时别退回去）
+
+1. `content` 是空字符串时 `.as_str()` 返回 `Some("")` → 会被当成「生成成功」，
+   写下一个空的 `summary.md`。**空正文必须报错，且不能落盘。**
+2. OpenAI 兼容分支**没传 `max_tokens`**（Anthropic 传了）→ 服务端可能用很小的默认值，
+   纪要悄悄被截断或返回空正文，而响应依旧是 200。**两个分支都要传。**
+3. `reqwest::Client::new()` **没有任何超时** → 服务端挂住时界面永远转圈，
+   既没结果也没错误。现在建连 20s / 总 300s。
+4. `content` 只认字符串 → Anthropic（一直是数组）和部分 OpenAI 兼容实现拿不到内容。
+   `extract_text()` 现在字符串与 `[{type,text}]` 数组都支持。
+
+### 4.11 日志与「失败要看得见」
+
+- 所有排查信息落盘到 `<安装目录>\logs\robin-YYYY-MM-DD.log`（`logging.rs`），
+  打包后 GUI 的 stderr 没人看得到，**不写日志等于没有日志**。
+- **API Key 一律过 `logging::redact()`** 再写，别图省事直接 `format!`。
+- 纪要失败会**弹窗**（`NoticeDialog`），不是页面上那行容易被错过的黄字。
+- 列表与详情对 `has_summary` 的口径必须一致（存在**且非空**），
+  否则会亮出一个点进去什么都没有的「纪要」标签。
+
+### 4.12 侧栏列表只在 `historyVersion` 变化时才重拉
+
+`Sidebar` 的 `MeetingList` 不轮询、不订阅事件，只在 `historyVersion` 或搜索词变化时
+重新 `listMeetings()`。所以**任何改变会议状态的写操作**（生成纪要、重新转写、改名、删除）
+都必须调一次 `session.refreshHistory()`，否则界面要等重启才更新。
+
+已经踩过：详情页点「生成纪要」后纪要写进磁盘了，侧栏却没有「纪要」标签。
+
+### 4.13 错误提示只给人话，详情进日志
+
+用户明确要求：*「不要把所有内容都打印到桌面端」*。
+
+- `summary.rs` 里 `status_hint()` / `transport_hint()` 把失败归类成一句可执行的话；
+  **原始 URL、状态码、响应体只写日志**。
+- 弹窗按钮是 `open_log_file`（**当前日志文件**），不是 `reveal_log_folder`。
+  设置页里那个「打开日志文件夹」保留 —— 那是浏览历史日志的入口。
+
+> ⚠️ **状态码不一定是模型服务给的**。地址填错时请求会打到 CDN / WAF / 网关 / 普通网站，
+> 它们照样回 401 / 403 / 404 / 405。所以 `status_hint(status, api_like)` 的第二个参数
+> 由 `looks_like_api_error(响应体)` 算出来：只有响应体像模型接口的错误
+> （`{"error": …}` / `{"type":"error",…}`）才敢说「Key 没权限」；
+> 不像就一律指向**接口地址**。**别只按状态码下结论。**
+>
+> 实测样本（2026-10-17）：
+> - `POST https://example.com/chat/completions` → `405` + `text/html` → 地址问题
+> - `POST https://api.openai.com/v2/chat/completions` → `404` + 空体 → 地址问题
+> - `POST https://api.openai.com/v1/chat/completions`（假 Key）→ `401` + `text/plain`
+>   但体是 `{"error":{…}}` → **认证问题**（所以不能靠 content-type 判断，要看响应体）
+
+### 4.14 取消：ASR 必须杀进程，纪要丢 future 就行
+
+- `Command::output()` 会一直等到子进程退出，**丢掉 async future 是停不掉一个正在推理的 exe 的**。
+  所以 ASR 改成 `spawn()` + `wait_with_output()`，登记 PID，取消时 `taskkill /F /PID`
+  （带 `CREATE_NO_WINDOW`，否则 GUI 进程会闪一个黑框）。
+- 纪要纯 async，`tokio::select!` 丢掉 future 即可，在途 HTTP 与 map-reduce 并发任务一起取消。
+- **取消 ≠ 失败**：`JobPhase` 有独立的 `"cancelled"`，界面用琥珀色说「已中断」。
+  取消时**不写** `transcript.md` / `summary.md`，已有内容不会被覆盖。
+- ⚠️ `cancel` 模块的测试必须串行（`SERIAL` 锁）：取消状态是进程级全局的，
+  `cargo test` 默认并行会把彼此的 `begin()` / `request()` 踩掉，表现为「取消了却还在等」。
+
+### 4.15 「未转写」≠「未识别」
+
+- `transcribed`（转写**是否执行过**）和 `has_transcript`（正文是否非空）是两个字段。
+- 判据 `was_transcribed()` = `manifest.transcribe_secs.is_some() || 正文非空`。
+  后半段是给 2026-10-15 之前的老会议兜底 —— 那时清单里还没有耗时字段，
+  只看 `transcribe_secs` 会让它们集体变成「未转写」。
+- `SCHEMA_VERSION` 3 → 4。**以后动 SCHEMA 记得再 +1**（见 §4.2）。
+
+### 4.16 日志要「能查」，但不能是噪音
+
+- **ASR 的 stderr 成功时不记**。一次 258 段的转写，stderr 原始 50611 字符
+  （每个 VAD 分段都打一遍 `[sensevoice] building graph …`），对排查零增量价值。
+  「用了哪个引擎、哪块卡」已经由 `RunInfo` 落在「转写完成：后端=… · 设备名」那一行。
+  **失败时才记**（那时它才是关键证据）。
+- 但**纪要的响应要记一小段**：模型偶尔回一段莫名其妙的东西（整篇纪要三个小节全是「无」），
+  只记「正文 34 字符」永远查不出原因。现在记 `finish_reason` + 正文开头 200 字符
+  （`logging::snippet`）。
+- 判断标准：**这条日志能不能回答一个具体的排查问题**。答不上就别记。
+
+### 4.17 纪要「有时只出几十个字」不是我们的 bug
+
+实测：同一场会议、同样的 `提示词=4996 字符`，14:31 回 34 字符（6.2s）、
+14:32 回 1610 字符（22.2s）。输入相同输出天差地别 → 服务端不确定性。
+
+已做三件事：
+
+1. `temperature` **0.2 → 0**（纪要要稳定复述，不需要发挥）
+2. 日志记 `finish_reason` + 正文开头，下次能直接看出模型抽了什么风
+3. `looks_empty()`：转写 ≥ 1000 字符而纪要 < 80 字符 → 判定空壳，**重试一次**并记 WARN
+
+> 重试只做一次，不做循环 —— 模型真觉得没内容可写，重试也救不回来。
+
+### 4.18 详情页是 `<pre>`，写进去的空行会原样显示
+
+模型经常在正文前带 `\n\n`，`<pre>` 会原样渲染成「纪要没顶格」。
+`write_summary` 落盘前 `trim()`，`history::get` 读的时候也 `trim()`
+（这样磁盘上的老文件不用重写也能正常显示）。
+
 ---
 
 ## 5. 常用命令
+
+### 4.19 DOCX 导出（改这块前先读）
+
+- 格式由**目标路径的扩展名**决定（`export::export`）—— 后端只认路径，不认前端点了哪个菜单。
+  认不出的后缀一律走 Markdown（挨着源码的 IPC 调用没有「diff」依赖）。
+- Word 版用 `docx-rs`，`--no-default-features`（不拉 image 特性，省几个 crate）。
+- 样式用 Word 内置 style id（`Heading 1` / `Heading 2`），导航窗格才认得出层级；
+  中文必须单独指定 `eastAsia` 字体，否则汉字掉回默认宋体。
+- ⚠️ **每开一篇列表都要发一套独立编号**。共用一份 numbering 的话，
+  「待办事项」的 1、2 和「待确认事项」的 1 会被 Word 连成 1、2、3。
+  `ListStyles` 就是干这个的；验证方式：解包看 `<w:numId>` 有几组。
+- 只解析纪要用得上的 markdown 形态。纪要格式由提示词固定，别做成通用渲染器。
+- 元信息由 `history::export_meta()` 单点提供，两种格式共用 —— 否则会各说一套。
 
 ### 5.1 构建
 

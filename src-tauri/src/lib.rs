@@ -2,8 +2,11 @@
 
 pub mod asr;
 pub mod audio;
+pub mod cancel;
 pub mod config;
+pub mod export;
 pub mod history;
+pub mod logging;
 pub mod mix;
 pub mod recorder;
 pub mod session;
@@ -51,6 +54,19 @@ pub struct ImportOutcome {
     pub transcript: asr::Transcript,
 }
 
+/// 界面上要给用户看的三个数据位置（设置页「数据与日志」）。
+#[derive(Debug, Clone, Serialize)]
+pub struct AppPaths {
+    /// 安装目录（程序本体与 `logs/` 所在处）。
+    pub install_dir: String,
+    /// 会议目录（可在设置里改）。
+    pub storage_dir: String,
+    /// 运行日志目录。
+    pub log_dir: String,
+    /// 配置文件所在目录。
+    pub config_dir: String,
+}
+
 /// 读取配置。
 #[tauri::command]
 fn get_config() -> Result<config::AppConfig, String> {
@@ -96,6 +112,57 @@ fn asr_info() -> Result<AsrInfo, String> {
 #[tauri::command]
 fn summary_prompt_default() -> String {
     config::default_summary_prompt()
+}
+
+/// 界面上要展示的几个数据位置。
+#[tauri::command]
+fn app_paths() -> AppPaths {
+    let app_config = config::load().unwrap_or_default();
+    AppPaths {
+        install_dir: config::exe_dir().display().to_string(),
+        storage_dir: app_config.storage_dir.display().to_string(),
+        log_dir: logging::log_dir()
+            .unwrap_or_else(|| config::exe_dir().join("logs"))
+            .display()
+            .to_string(),
+        config_dir: config::config_path()
+            .and_then(|path| path.parent().map(Path::to_path_buf))
+            .map(|path| path.display().to_string())
+            .unwrap_or_else(|| "（未初始化）".into()),
+    }
+}
+
+/// 在资源管理器里打开日志文件夹。目录不存在就先建出来 ——
+/// 用户点这个按钮的时机往往正是「什么都没发生」，不该再给他一个错误。
+#[tauri::command(async)]
+fn reveal_log_folder<R: Runtime>(app: AppHandle<R>) -> Result<(), String> {
+    let dir = logging::log_dir().unwrap_or_else(|| config::exe_dir().join("logs"));
+    std::fs::create_dir_all(&dir).map_err(|error| format!("创建日志目录失败：{error}"))?;
+    app.opener()
+        .reveal_item_in_dir(&dir)
+        .map_err(|error| error.to_string())
+}
+
+/// 直接打开**当前这个日志文件**（不是目录）。
+///
+/// 出错弹窗上挂的就是它：用户点一下就该看到这次失败的完整记录，
+/// 而不是先开一个目录、再从一堆按天命名的文件里自己找今天那个。
+#[tauri::command(async)]
+fn open_log_file<R: Runtime>(app: AppHandle<R>) -> Result<(), String> {
+    let path = logging::current_file()
+        .ok_or_else(|| "还没有生成任何日志文件".to_string())?;
+    app.opener()
+        .open_path(path.display().to_string(), None::<&str>)
+        .map_err(|error| format!("打开日志文件失败：{error}"))
+}
+
+/// 中断当前正在跑的转写 / 纪要。
+///
+/// 幂等：没有任务在跑时调用也安全。前端不关心返回值 ——
+/// 它自己记着「是我点的停止」，据此把结果判成「已中断」而不是「出错」。
+#[tauri::command]
+fn cancel_job() {
+    cancel::request();
 }
 
 /// 开始录音。新建一个带时间戳的会议目录。
@@ -194,6 +261,8 @@ async fn transcribe_meeting<R: Runtime>(
         return Err(format!("音频文件不存在：{}", audio.display()));
     }
 
+    // 新任务开始：清掉上一次的「已取消」标记，否则用户上次点过停止，这次一进来就被打断。
+    cancel::begin();
     let (transcript, run) = run_asr(&app, &audio).await?;
     finish_transcription(&dir, &transcript, &run)?;
     Ok(transcript)
@@ -243,6 +312,16 @@ async fn import_audio<R: Runtime>(
     };
     let audio = session.directory.join(&audio_name);
     std::fs::copy(&source, &audio).map_err(|error| format!("拷贝音频失败：{error}"))?;
+    logging::info(format!(
+        "导入音频：{} → {}（识别出的容器 {}）",
+        source.display(),
+        audio.display(),
+        if extension.is_empty() {
+            "未知"
+        } else {
+            extension.as_str()
+        }
+    ));
 
     let now = Local::now();
     history::write_manifest(
@@ -268,7 +347,16 @@ async fn import_audio<R: Runtime>(
     )
     .map_err(|error| format!("{error:#}"))?;
 
-    let (transcript, run) = run_asr(&app, &audio).await?;
+    cancel::begin();
+    let (transcript, run) = match run_asr(&app, &audio).await {
+        Ok(result) => result,
+        Err(error) => {
+            // 转写失败（含被用户中断）也要把这场会议放进历史：
+            // 音频已经拷进来了，用户在列表里该看到它，状态是「未转写」。
+            let _ = reindex(&session.directory);
+            return Err(error);
+        }
+    };
     finish_transcription(&session.directory, &transcript, &run)?;
 
     Ok(ImportOutcome {
@@ -303,8 +391,11 @@ async fn generate_summary<R: Runtime>(
     let handle = app.clone();
     // 只计大模型这一步的耗时 —— 读库、读配置都是毫秒级，混进来反而看不清。
     let started = Instant::now();
-    let markdown = client
-        .generate_with_progress(&transcript, move |progress| {
+    cancel::begin();
+    // 取消靠 `select!`：谁先完成听谁的。取消时整个 future 被丢掉，
+    // 在途的 HTTP 请求随之断掉（map-reduce 的并发任务也一起没了）。
+    let result = tokio::select! {
+        result = client.generate_with_progress(&transcript, move |progress| {
             let _ = handle.emit(
                 "summary-progress",
                 serde_json::json!({
@@ -313,12 +404,34 @@ async fn generate_summary<R: Runtime>(
                     "total": progress.total,
                 }),
             );
-        })
-        .await
-        .map_err(|error| format!("{error:#}"))?;
+        }) => result,
+        _ = cancel::wait_cancelled() => Err(anyhow::anyhow!(cancel::CANCELLED_MESSAGE)),
+    };
+    let markdown = result.map_err(|error| {
+        if cancel::is_cancelled() {
+            logging::warn(format!("纪要生成被用户中断：{}", dir.display()));
+        }
+        format!("{error:#}")
+    })?;
     let secs = started.elapsed().as_secs_f64();
 
+    // 空正文绝不能落盘：写下空的 `summary.md` 会留下一场「看着有纪要、点进去什么都没有」
+    // 的会议，用户还以为是自己没点到。宁可报错，让他知道这次没成功。
+    if markdown.trim().is_empty() {
+        logging::error(format!(
+            "纪要生成中止：模型返回空正文（{}，耗时 {secs:.1}s）",
+            dir.display()
+        ));
+        return Err("模型返回了空内容，纪要没有生成。详细请求与响应见日志。".into());
+    }
+
     history::write_summary(&dir, &markdown, Some(secs)).map_err(|error| format!("{error:#}"))?;
+    logging::info(format!(
+        "纪要已落盘：{}（{:.1}s，{} 字符）",
+        dir.join("summary.md").display(),
+        secs,
+        markdown.chars().count()
+    ));
     // 前端靠它把「转写 + 纪要」的总耗时拼出来（两者是先后跑的，所以是相加）。
     let _ = app.emit("summary-finished", serde_json::json!({ "secs": secs }));
     reindex(&dir)?;
@@ -349,14 +462,16 @@ fn rename_meeting(directory: String, title: String) -> Result<(), String> {
         .map_err(|error| format!("{error:#}"))
 }
 
-/// 把一场会议导成 Markdown 写到 `target`（路径由界面用保存对话框拿到）。
+/// 把一场会议导出成 Markdown 或 Word（`.docx`）。
+///
+/// 格式由**目标路径的扩展名**决定：`.docx` → Word，其它一律 Markdown。
+/// 路径由界面用保存对话框拿到，所以用户选哪个格式，文件名就带哪个后缀。
 #[tauri::command(async)]
 fn export_meeting(directory: String, target: String) -> Result<(), String> {
     let detail = history::History::open_default()
         .and_then(|db| db.get(Path::new(&directory)))
         .map_err(|error| format!("{error:#}"))?;
-    std::fs::write(&target, history::export_markdown(&detail))
-        .map_err(|error| format!("写入导出文件失败：{error}"))
+    export::export(&detail, Path::new(&target)).map_err(|error| format!("{error:#}"))
 }
 
 /// 删除整场会议（目录 + 索引行）。路径护栏在 `history::History::remove` 里。
@@ -380,6 +495,18 @@ fn reveal_meeting_folder<R: Runtime>(app: AppHandle<R>, directory: String) -> Re
     app.opener()
         .reveal_item_in_dir(&path)
         .map_err(|error| error.to_string())
+}
+
+/// 日志目录：**安装目录下的 `logs/`**（和 `Meetings/` 并列，用户一眼能找到）。
+///
+/// 和会议目录同理，安装到只读位置时创建会失败，这时退回应用数据目录 ——
+/// 日志写不出来不该让应用起不来，但也不该悄悄丢掉。
+fn default_log_dir(data_dir: &Path) -> PathBuf {
+    let installed = config::exe_dir().join("logs");
+    match std::fs::create_dir_all(&installed) {
+        Ok(()) => installed,
+        Err(_) => data_dir.join("logs"),
+    }
 }
 
 /// 默认会议目录：**安装目录下的 `Meetings`**。
@@ -422,8 +549,16 @@ async fn run_asr<R: Runtime>(
         model: app_config.asr_model.clone(),
         vad: app_config.asr_vad.clone(),
     };
-    let prepared = audio::prepare_for_asr(audio).map_err(|error| format!("{error:#}"))?;
+    let prepared = audio::prepare_for_asr(audio).map_err(|error| {
+        logging::error(format!("音频预处理失败（{}）：{error:#}", audio.display()));
+        format!("{error:#}")
+    })?;
     let path = prepared.path.clone();
+    logging::info(format!(
+        "音频就绪：原始={} 实际送入={}",
+        audio.display(),
+        path.display()
+    ));
     let _ = app.emit(
         "asr-started",
         serde_json::json!({ "path": path.display().to_string() }),
@@ -555,10 +690,27 @@ pub fn run() {
                 config::set_config_path(config_dir.join("config.json"));
             }
             // 默认会议存储目录 + 会议历史索引库。
-            if let Ok(data_dir) = handle.path().app_data_dir() {
-                config::set_default_storage_dir(default_storage_dir(&data_dir));
+            let data_dir = handle.path().app_data_dir().ok();
+            if let Some(data_dir) = &data_dir {
+                config::set_default_storage_dir(default_storage_dir(data_dir));
                 history::set_db_path(data_dir.join("history.db"));
             }
+
+            // 日志：越早起来越好，后面所有排查都靠它。保留天数从配置读。
+            let retention = config::load()
+                .map(|app_config| app_config.log_retention_days)
+                .unwrap_or_else(|_| config::default_log_retention_days());
+            let log_dir = data_dir
+                .as_deref()
+                .map(default_log_dir)
+                .unwrap_or_else(|| config::exe_dir().join("logs"));
+            logging::init(log_dir.clone(), retention);
+            logging::info(format!(
+                "启动 Robin {} —— 安装目录 {}，日志目录 {}",
+                env!("CARGO_PKG_VERSION"),
+                config::exe_dir().display(),
+                log_dir.display()
+            ));
 
             spawn_recording_reporter(handle);
             spawn_initial_index();
@@ -570,6 +722,10 @@ pub fn run() {
             save_config,
             asr_info,
             summary_prompt_default,
+            app_paths,
+            reveal_log_folder,
+            open_log_file,
+            cancel_job,
             list_audio_devices,
             start_recording,
             stop_recording,

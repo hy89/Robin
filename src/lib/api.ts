@@ -1,6 +1,7 @@
 import { invoke } from "@tauri-apps/api/core";
 import type {
   AppConfig,
+  AppPaths,
   AsrInfo,
   AudioDeviceList,
   ImportOutcome,
@@ -18,6 +19,18 @@ export const getConfig = () => invoke<AppConfig>("get_config");
 /** 保存配置（注意参数名 appConfig 对应 Rust 的 app_config）。 */
 export const saveConfig = (appConfig: AppConfig) =>
   invoke<void>("save_config", { appConfig });
+
+/** 界面要展示的几个数据位置（安装目录 / 会议目录 / 日志目录 / 配置目录）。 */
+export const appPaths = () => invoke<AppPaths>("app_paths");
+
+/** 在资源管理器里打开日志文件夹。 */
+export const revealLogFolder = () => invoke<void>("reveal_log_folder");
+
+/** 直接打开当前这个日志文件（出错弹窗上挂的就是它）。 */
+export const openLogFile = () => invoke<void>("open_log_file");
+
+/** 中断当前正在跑的转写 / 纪要。幂等。 */
+export const cancelJob = () => invoke<void>("cancel_job");
 
 /** 当前 ASR 运行信息（设置页自检用）。 */
 export const asrInfo = () => invoke<AsrInfo>("asr_info");

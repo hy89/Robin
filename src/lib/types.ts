@@ -23,6 +23,20 @@ export interface AppConfig {
   capture_system: boolean;
   summary_concurrency: number;
   summary_interval_ms: number;
+  /** 运行日志保留天数（默认 7）。日志落在安装目录下的 `logs/`。 */
+  log_retention_days: number;
+}
+
+/** 与 Rust 侧 `lib::AppPaths` 对齐（设置页「数据与日志」）。 */
+export interface AppPaths {
+  /** 安装目录（程序本体与 `logs/` 所在处）。 */
+  install_dir: string;
+  /** 会议目录（可在设置里改）。 */
+  storage_dir: string;
+  /** 运行日志目录。 */
+  log_dir: string;
+  /** 配置文件所在目录。 */
+  config_dir: string;
 }
 
 /** 与 Rust 侧 `AsrInfo` 对齐。 */
@@ -111,6 +125,14 @@ export interface MeetingSummary {
   /** Unix 秒，排序用。 */
   created_ts: number;
   duration_secs: number;
+  /**
+   * 转写**是否执行过**（跑完并落了盘，哪怕一个字都没识别出来）。
+   *
+   * 与 `has_transcript` 刻意分开：没转过 / 被中断是 `false`；
+   * 转完了但这段录音里没人声是 `true` 且 `has_transcript` 为 `false`。
+   */
+  transcribed: boolean;
+  /** 转写正文是否非空。 */
   has_transcript: boolean;
   has_summary: boolean;
   /** 是导入的外部音频（而不是本应用录的）。 */
@@ -126,6 +148,8 @@ export interface MeetingDetail {
   created_at: string;
   created_ts: number;
   duration_secs: number;
+  /** 转写是否执行过（哪怕没识别出任何文字）。 */
+  transcribed: boolean;
   has_summary: boolean;
   audio_file: string | null;
   /** 导入时的原始路径，仅作溯源展示。 */

@@ -4,6 +4,7 @@ import Sidebar from "./components/Sidebar";
 import RecordView from "./components/RecordView";
 import SettingsView from "./components/SettingsView";
 import MeetingDetailView from "./components/MeetingDetailView";
+import NoticeDialog from "./components/NoticeDialog";
 import { SessionProvider, useSession } from "./lib/session";
 
 /**
@@ -63,6 +64,8 @@ function Shell() {
           )}
         </main>
       </div>
+      {/* 异常弹窗挂在最外层：无论当前在哪个视图，失败都要能弹到用户眼前。 */}
+      <NoticeDialog />
     </div>
   );
 }
