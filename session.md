@@ -26,8 +26,11 @@ ASR 用 **FunASR / SenseVoiceSmall 的 llama.cpp + GGUF 版**，随包分发，�
 
 | 用途 | 怎么拿 |
 |---|---|
+| **功能与用法（用户向）** | 本仓库 `README.md` —— v0.1.0 基线：支持什么功能、什么设备、怎么用 |
+| **构建与打包（开发向）** | 本仓库 `docs/开发与打包.md` —— 怎么跑起来、怎么打包、踩过哪些坑、目录结构 |
 | **开发日志 / 决策记录** | 本仓库 `docs/development-log.md` —— **每个里程碑的关键决策、实测数据、踩过的坑都在里面**。要理解"为什么这么设计"去读它 |
 | **待办** | 本仓库 `docs/TODO.md` —— 还没做、但已经想清楚要做什么的事（含验收标准）。接手前先看它 |
+| **版本记录** | 本仓库 `docs/CHANGELOG.md` —— 每个版本能做什么、修了什么 |
 | **meetily**（UI / 打包 / 架构 / macOS 参考） | <https://github.com/Zackriya-Solutions/meetily> —— 需要时 clone 一份，**不用拷来拷去** |
 | **FunASR 运行时可执行文件** | <https://github.com/modelscope/FunASR/releases>，标签 `runtime-llamacpp-v0.2.6` |
 | **GGUF 模型** | <https://huggingface.co/FunAudioLLM/SenseVoiceSmall-GGUF>、<https://huggingface.co/FunAudioLLM/fsmn-vad-GGUF> |
@@ -69,10 +72,11 @@ ASR 用 **FunASR / SenseVoiceSmall 的 llama.cpp + GGUF 版**，随包分发，�
 | **转写 / 纪要可中断** | ✅ `cancel.rs`：ASR 按 PID 杀进程、纪要丢 future；`JobPhase = "cancelled"`（见 §4.14） |
 | **未转写 vs 未识别** | ✅ 索引加 `transcribed`，`SCHEMA_VERSION` 3 → 4（见 §4.15） |
 | **导出 DOCX** | ✅ `export.rs`：按目标路径扩展名分流，Markdown 与 Word 内容逐节对应（见 §4.19） |
+| **输出上限可配** | ✅ 分段提取原来写死 1024 → 做成 `summary_max_tokens`（默认 8192）；单段失败不再拖垮整份（见 §4.20） |
 
 **当前质量基线**（2026-10-17 在装有 Rust 1.99 + MSVC 的机器上**实测**）：
 
-- `cargo test --lib` → **147 passed / 0 failed**（0.5s）
+- `cargo test --lib` → **151 passed / 0 failed**（0.7s）
 - `cargo check --all-targets` → **0 warning / 0 error** ✅
 - `npx tsc --noEmit` → 无错 ✅
 - `npm run build` → 通过（JS 291.5 KB / CSS 26.3 KB）✅
@@ -89,9 +93,13 @@ cuda 版带 CUDA 构建 + cuBLAS DLL、通用版带 CPU + Vulkan 两个构建。
 1. **M5：macOS 支持**（打包 + 系统音频方案 + 图标/品牌）—— 见 §6，这是最大的一块。
 2. **CUDA 变体**：打包链路已补齐、安装包已产出，但**架构只覆盖 RTX 30 / 40 系** ——
    GTX 10/16 系与 RTX 20 系装上去会退回 CPU（实测，见 §7.2）。要给这些卡做 CUDA 包得自己按 `sm_61` 重建。
-3. **通用版安装包**：已产出，本机端到端验证过（`auto` → Vulkan，走 GTX 1060，比 CPU 快 5 倍）。
-4. **M6 的剩余部分**：PDF 导出、说话人分离 —— 当初就明确划在范围外，Markdown 导出已交付。做不做看需求。
-5. **GUI 手动走一遍**（录音 → 转写 → 生成中遮罩 → 耗时显示）—— 代码层过了 110 个测试与 tsc，但没人实际点过。
+3. **ASR 引擎插件化**：引擎目前是**编译期写死**的，换模型要改代码重打包。
+   候选（Qwen3-ASR / MiMo v2.5 ASR）的对比分析还没做，见 `docs/TODO.md` 第 2 条
+   —— 那条明确写了「先别动手」。
+4. **说话人分离**：没做。**PDF 导出**也没做（Markdown 与 Word 已有）。
+
+已经交付、别再当成待办的：通用版安装包、GUI 端到端验证（用户实机跑过很多轮：
+录音 / 导入 / 中断 / 导出都点过）、Markdown 与 Word 导出。
 
 ---
 
@@ -300,6 +308,29 @@ FunASR **只认 wav / mp3 / flac**。用户手上常是改过后缀的 MP4 容�
   `ListStyles` 就是干这个的；验证方式：解包看 `<w:numId>` 有几组。
 - 只解析纪要用得上的 markdown 形态。纪要格式由提示词固定，别做成通用渲染器。
 - 元信息由 `history::export_meta()` 单点提供，两种格式共用 —— 否则会各说一套。
+
+### 4.20 纪要的输出上限：别再写死
+
+**踩过的坑**：分段提取原来写死 `MAP_MAX_TOKENS = 1024`。近 3 小时、五六万字的转写切 10 段，
+第 6 段报「模型输出被长度上限截断，没有留下正文」。
+
+不是上下文不够 —— Agnes 2.5 Flash 上下文 **512K**、最大输出 **65.5K**。
+是 1024 太小：会「先想后说」的模型把 token 全花在推理上，正文一个字没留下，
+而 `finish_reason` 仍是 `length`，于是被判成「输出被截断」。
+
+现在的规矩：
+
+- 输出上限是**参数** `config.summary_max_tokens`（默认 8192，下限保护 256）。
+  分段提取与最终成文共用它 —— **不要再引入第二个写死的常量**。
+- **单段失败不丢内容**：`extract_chunk()` 失败就把这一段**劈成两半**重试
+  （6000→3000→1500→750，`MIN_SPLIT_CHARS=800` 兜底）。**不要改成「跳过」** ——
+  跳过等于纪要里少一块内容而用户不知道，比报错更糟。
+  真劈到最小粒度仍失败才计数，并在纪要末尾标注「有 N 处内容未能提取」。
+  只有**全部**段都失败才整个报错。
+- **汇总阶段也有输入上界**：要点总量超过 `REDUCE_INPUT_CHARS`（24000 字符）时，
+  `condense()` 先按每 `MERGE_GROUP`（4）段一轮合并压短，再进最终成文。
+- 段数**不是固定值**：`CHUNK_SIZE = 6000` 字符/段，段数 = 内容长度 ÷ 6000。
+- 报错文案必须指向可调的参数（「设置 → 单次输出上限」），别让人去换模型。
 
 ### 5.1 构建
 

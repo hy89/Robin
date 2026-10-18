@@ -26,10 +26,25 @@
   `Get-Process -Id <pid> | Select CPU,WorkingSet,Threads` 看 CPU 是否冻结
 - 已排除：内存（32 G 总 / 18 G 空闲）、`RUSTC_WRAPPER`（无）、cargo config（无）、磁盘（1.3 T 空闲）
 
-## 验证过的基线（2026-10-17）
+## 验证过的基线（2026-10-18）
 
-`cargo check --all-targets` 0 warning / 0 error；`cargo test --lib` **147 passed**；
-`npx tsc --noEmit` 无错；`npm run build` JS 291.5 KB / CSS 26.3 KB。
+`cargo check --all-targets` 0 warning / 0 error；`cargo test --lib` **149 passed**；
+`npx tsc --noEmit` 无错；`npm run build` JS 292.2 KB / CSS 26.7 KB。
+
+## ⚠️ 纪要的输出上限：不要再写死
+
+分段提取曾经写死 `MAP_MAX_TOKENS = 1024`，长音频（五六万字切 10 段）必然报
+「模型输出被长度上限截断」。不是上下文不够 —— Agnes 2.5 Flash 上下文 512K、最大输出 65.5K。
+是 1024 太小，会「先想后说」的模型把 token 花在推理上，正文为空而 `finish_reason=length`。
+
+- 输出上限是参数 `config.summary_max_tokens`（默认 8192，下限 256），map 与 final 共用。
+- **单段失败要「劈半重试」，绝不能「跳过」**：`extract_chunk()` 递归劈
+  （6000→3000→1500→750，`MIN_SPLIT_CHARS=800` 兜底）。跳过等于纪要少一块内容而用户
+  不知道，比报错更糟。真劈到最小粒度仍失败才计数，并在纪要末尾标注「有 N 处内容未能提取」。
+- 汇总输入有上界：`condense()` 在要点总量 > 24000 字符时按每 4 段一轮合并。
+- 段数不是固定值：`CHUNK_SIZE = 6000` 字符/段。
+- 报错文案必须指向可调参数（设置 → 单次输出上限）。
+- `max_tokens` 是**每次请求**的参数，不是累计额度；调大不会多花钱。
 
 ## 几条改代码时必须记住的约定
 
