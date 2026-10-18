@@ -9,6 +9,10 @@ use std::time::{Duration, Instant};
 use tokio::task::JoinSet;
 
 /// 每块转写文案的字数上限（按字符计）。取较保守的值以兼容 8k 上下文的小模型。
+///
+/// **段数不是固定值**，它由内容长度除出来：6 万字的转写 ≈ 10 段，1.2 万字 ≈ 2 段。
+/// 6000 个汉字约 4000～6000 token 输入，现代模型的上下文都放得下，
+/// 同时又足够长，不会把上下文切得太碎导致要点丢失。
 pub const CHUNK_SIZE: usize = 6000;
 
 /// 单次请求的总超时。
@@ -44,10 +48,26 @@ pub const DEFAULT_SUMMARY_PROMPT: &str = "你是一名专业的中文会议纪�
 3. 某一节确实没有可写的内容才写“无”；不要把本该有内容的一节写成“无”。\n\
 4. 不要输出与总结无关的解释或客套话。";
 
-/// 每块要点提取的最大输出 token。
-const MAP_MAX_TOKENS: u32 = 1024;
-/// 最终纪要的最大输出 token。
-const FINAL_MAX_TOKENS: u32 = 8192;
+/// 汇总阶段的输入上限（字符）。
+///
+/// 片段的要点全堆进最终请求时，如果总量太大就可能撑爆模型上下文。
+/// 超过这个值先做一轮「合并」把要点压短，再进最终成文。
+///
+/// 定在 24000：10 段要点（每段约 1500 字）是 15000，正常情况不会触发；
+/// 只有真的超长（几十段）才多跑一轮。
+const REDUCE_INPUT_CHARS: usize = 24_000;
+
+/// 每轮合并多少个片段要点。
+const MERGE_GROUP: usize = 4;
+
+/// 劈半的最小粒度：比这个还短就不再往下劈 ——
+/// 几百字的片段不可能「因为太长而写不出来」，再劈只会无限递归。
+const MIN_SPLIT_CHARS: usize = 800;
+/// 递归层数保险。正常情况下由 `MIN_SPLIT_CHARS` 兜住（6000→3000→1500→750 就停了）。
+const MAX_SPLIT_DEPTH: usize = 6;
+
+/// 输出上限的下限保护：用户把参数填成 0 或很小的值时，至少给模型留点空间。
+const MIN_MAX_TOKENS: u32 = 256;
 
 /// 摘要处理的阶段，用于向界面汇报进度。
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
@@ -144,10 +164,12 @@ impl SummaryClient {
         let concurrency = self.config.summary_concurrency.clamp(1, total);
         let interval = Duration::from_millis(self.config.summary_interval_ms);
         let mut results: Vec<Option<String>> = (0..total).map(|_| None).collect();
-        let mut set: JoinSet<Result<(usize, String)>> = JoinSet::new();
+        let mut set: JoinSet<(usize, String, usize)> = JoinSet::new();
         let mut next = 0usize;
         let mut completed = 0usize;
         let mut started = 0usize;
+        // 劈到最小粒度仍失败的子块数（正常情况下是 0）
+        let mut lost_pieces = 0usize;
 
         on_progress(SummaryProgress {
             stage: SummaryStage::Map,
@@ -164,20 +186,23 @@ impl SummaryClient {
                 started += 1;
                 let index = next;
                 next += 1;
-                let prompt = map_prompt(&chunks[index], index + 1, total);
+                let text = chunks[index].clone();
+                let label = format!("第 {}/{} 段", index + 1, total);
                 let client = self.client.clone();
                 let config = self.config.clone();
                 set.spawn(async move {
-                    let extract = complete(&client, &config, prompt, MAP_MAX_TOKENS)
-                        .await
-                        .with_context(|| format!("第 {}/{} 段关键信息提取失败", index + 1, total))?;
-                    Ok((index, extract))
+                    // 失败不放弃这一块：`extract_chunk` 会劈半重试，
+                    // 把「少一段内容」的概率压到极低。
+                    let (extract, lost) =
+                        extract_chunk(&client, &config, &text, &label, 0).await;
+                    (index, extract, lost)
                 });
             }
 
             match set.join_next().await {
-                Some(Ok(Ok((index, extract)))) => {
+                Some(Ok((index, extract, lost))) => {
                     results[index] = Some(extract);
+                    lost_pieces += lost;
                     completed += 1;
                     on_progress(SummaryProgress {
                         stage: SummaryStage::Map,
@@ -185,8 +210,6 @@ impl SummaryClient {
                         total,
                     });
                 }
-                // 任一块失败即中止；JoinSet 析构时会取消其余在途请求。
-                Some(Ok(Err(error))) => return Err(error),
                 Some(Err(join_error)) => return Err(anyhow!("摘要任务异常：{join_error}")),
                 None => break,
             }
@@ -194,22 +217,76 @@ impl SummaryClient {
 
         let extracts: Vec<String> = results
             .into_iter()
-            .map(|value| value.unwrap_or_default())
+            .flatten()
+            .filter(|value| !value.trim().is_empty())
             .collect();
+        if extracts.is_empty() {
+            return Err(anyhow!("所有分段都没有提取到内容，无法生成纪要（详见日志）"));
+        }
+        if lost_pieces > 0 {
+            logging::warn(format!(
+                "有 {lost_pieces} 处内容劈到最小粒度仍未提取成功，纪要会缺这部分"
+            ));
+        }
 
-        // 汇总生成最终纪要（输入已很小）。
+        // 片段要点太多时先合并压短，否则最终请求可能撑爆模型上下文。
+        let extracts = self.condense(extracts).await?;
+
+        // 汇总生成最终纪要。
         on_progress(SummaryProgress {
             stage: SummaryStage::Reduce,
             current: total,
             total,
         });
         let label = format!("map-reduce {total} 块");
-        self.finalize(
-            reduce_prompt(effective_prompt(&self.config), &extracts),
-            transcript.chars().count(),
-            &label,
-        )
-        .await
+        let mut markdown = self
+            .finalize(
+                reduce_prompt(effective_prompt(&self.config), &extracts),
+                transcript.chars().count(),
+                &label,
+            )
+            .await?;
+
+        // 真的丢了内容就明说，别让用户以为这份纪要是完整的。
+        if lost_pieces > 0 {
+            markdown.push_str(&format!(
+                "\n\n---\n\n> ⚠️ 有 {lost_pieces} 处内容未能提取，本纪要可能不完整。详情见日志。"
+            ));
+        }
+        Ok(markdown)
+    }
+
+    /// 把片段要点压到 [`REDUCE_INPUT_CHARS`] 以内。
+    ///
+    /// 一轮轮把相邻的若干个要点合并成一段，直到总量达标或只剩一段。
+    /// 每轮至少缩到 1/[`MERGE_GROUP`]，所以一定会收敛。
+    ///
+    /// 正常长度（10 段左右）根本不会进来 —— 只有几十段的超长音频才会多跑一轮。
+    async fn condense(&self, mut extracts: Vec<String>) -> Result<Vec<String>> {
+        let mut round = 0;
+        loop {
+            let total_chars: usize = extracts.iter().map(|item| item.chars().count()).sum();
+            if total_chars <= REDUCE_INPUT_CHARS || extracts.len() <= 1 {
+                return Ok(extracts);
+            }
+            round += 1;
+            logging::info(format!(
+                "要点共 {total_chars} 字符，超过汇总上限 {REDUCE_INPUT_CHARS}，第 {round} 轮合并"
+            ));
+            let max_tokens = self.config.summary_max_tokens.max(MIN_MAX_TOKENS);
+            let mut merged: Vec<String> = Vec::new();
+            for group in extracts.chunks(MERGE_GROUP) {
+                if group.len() == 1 {
+                    merged.push(group[0].clone());
+                    continue;
+                }
+                let text = complete(&self.client, &self.config, merge_prompt(group), max_tokens)
+                    .await
+                    .with_context(|| format!("第 {round} 轮要点合并失败"))?;
+                merged.push(text);
+            }
+            extracts = merged;
+        }
     }
 
     /// 最终成文：请求 → 「太短就重试一次」→ 去掉首尾空白。
@@ -229,8 +306,9 @@ impl SummaryClient {
         label: &str,
     ) -> Result<String> {
         let started = Instant::now();
+        let max_tokens = self.config.summary_max_tokens.max(MIN_MAX_TOKENS);
         let mut markdown =
-            complete(&self.client, &self.config, prompt.clone(), FINAL_MAX_TOKENS).await?;
+            complete(&self.client, &self.config, prompt.clone(), max_tokens).await?;
 
         if looks_empty(&markdown, transcript_chars) {
             logging::warn(format!(
@@ -239,7 +317,7 @@ impl SummaryClient {
                 markdown.trim().chars().count(),
                 logging::snippet(&markdown, 50),
             ));
-            markdown = complete(&self.client, &self.config, prompt, FINAL_MAX_TOKENS).await?;
+            markdown = complete(&self.client, &self.config, prompt, max_tokens).await?;
         }
 
         let markdown = markdown.trim().to_string();
@@ -416,7 +494,10 @@ async fn complete(
             "纪要 API 返回 {status} 但没有正文（finish_reason={finish_reason:?}，{secs:.1}s）：{}",
             logging::preview(&raw)
         ));
-        return Err(anyhow!("{}", empty_content_hint(&body, &finish_reason)));
+        return Err(anyhow!(
+            "{}",
+            empty_content_hint(&body, &finish_reason, max_tokens)
+        ));
     }
 
     // 成功也记一小段正文开头。模型偶尔会回一段莫名其妙的东西
@@ -535,11 +616,15 @@ fn extract_text(provider: &Provider, body: &Value) -> Option<String> {
 }
 
 /// 「200 但没正文」时给用户一句能对症下药的话，而不是让他去猜。
-fn empty_content_hint(body: &Value, finish_reason: &str) -> String {
+fn empty_content_hint(body: &Value, finish_reason: &str, max_tokens: u32) -> String {
     if finish_reason == "length" {
-        return "模型输出被长度上限截断，没有留下正文。请换一个输出上限更大的模型，\
-                或把转写内容分短一些再试。"
-            .into();
+        // 最常见的一类：会先输出推理过程的模型，把 token 全花在「想」上，
+        // 正文一个字都没留下，而 finish_reason 仍是 length。
+        return format!(
+            "模型输出被上限截断（当前上限 {max_tokens} token），没有留下正文。\
+             请到「设置 → 单次输出上限」把它调大（比如 16384），\
+             或换一个输出上限更大的模型。"
+        );
     }
     let message = &body["choices"][0]["message"];
     if message["reasoning_content"].as_str().is_some()
@@ -633,7 +718,6 @@ fn effective_prompt(config: &AppConfig) -> &str {
 }
 
 /// 文案较短、单次生成纪要的提示词：用户提示词 + 转写正文。
-/// 文案较短、单次生成纪要的提示词：用户提示词 + 转写正文。
 ///
 /// 措辞刻意中立（「转写内容」而不是「会议转写内容」）—— 音频完全可能不是会议。
 fn single_pass_prompt(instruction: &str, chunk: &str) -> String {
@@ -647,9 +731,9 @@ fn single_pass_prompt(instruction: &str, chunk: &str) -> String {
 ///
 /// 同样要兼容非会议内容：只认「决定 / 待办 / 待确认」的话，
 /// 一段两小时的课程会被压成几句话都没有。
-fn map_prompt(chunk: &str, index: usize, total: usize) -> String {
+fn map_prompt(chunk: &str, label: &str) -> String {
     format!(
-        "你是一名中文内容总结助理。下面是一段录音转写的片段（第 {index}/{total} 段）。\n\
+        "你是一名中文内容总结助理。下面是一段录音转写的片段（{label}）。\n\
 请提取这段内容的关键信息，供后续汇总成一份完整的总结。\n\n\
 要求：\n\
 1. 只依据片段内容，不要编造。\n\
@@ -662,7 +746,108 @@ fn map_prompt(chunk: &str, index: usize, total: usize) -> String {
     )
 }
 
+/// 把一段文案劈成两半，尽量在换行处断开（别把一句话劈成两截）。
+///
+/// 只在 `extract_chunk()` 的失败兜底里用。
+fn split_in_half(text: &str) -> (String, String) {
+    let total = text.chars().count();
+    let mid = total / 2;
+    let byte_mid = text
+        .char_indices()
+        .nth(mid)
+        .map(|(byte, _)| byte)
+        .unwrap_or(text.len());
+    // 优先用中点之前最后一个换行；没有就按字符硬切
+    let byte_split = text[..byte_mid]
+        .rfind('\n')
+        .filter(|byte| *byte > 0)
+        .unwrap_or(byte_mid);
+    let (left, right) = text.split_at(byte_split);
+    (left.trim().to_string(), right.trim().to_string())
+}
+
+/// 提取一段的要点；失败就**劈成两半再试**。
+///
+/// 为什么不直接跳过失败的段：跳过 = 纪要里少一块内容，而用户完全不知道。
+/// 劈半之后每半更短、更容易成功，绝大多数情况能把内容救回来。
+/// 真劈到最小粒度还失败，才计数 —— 最终纪要末尾会明确标出来，不静默丢。
+///
+/// 返回 `(提取到的要点, 彻底失败的子块数)`。
+async fn extract_chunk(
+    client: &Client,
+    config: &AppConfig,
+    text: &str,
+    label: &str,
+    depth: usize,
+) -> (String, usize) {
+    let max_tokens = config.summary_max_tokens.max(MIN_MAX_TOKENS);
+
+    match complete(client, config, map_prompt(text, label), max_tokens).await {
+        Ok(extract) => return (extract, 0),
+        Err(error) => logging::warn(format!("{label} 提取失败：{error:#}")),
+    }
+
+    let chars = text.chars().count();
+    if chars > MIN_SPLIT_CHARS && depth < MAX_SPLIT_DEPTH {
+        let (left, right) = split_in_half(text);
+        if !left.is_empty() && !right.is_empty() {
+            logging::info(format!(
+                "{label} 劈成两半重试（各约 {} 字符）",
+                chars / 2
+            ));
+            let (a, failed_a) = Box::pin(extract_chunk(
+                client,
+                config,
+                &left,
+                &format!("{label}·前半"),
+                depth + 1,
+            ))
+            .await;
+            let (b, failed_b) = Box::pin(extract_chunk(
+                client,
+                config,
+                &right,
+                &format!("{label}·后半"),
+                depth + 1,
+            ))
+            .await;
+            return (
+                format!("{a}\n{b}").trim().to_string(),
+                failed_a + failed_b,
+            );
+        }
+    }
+
+    // 已经劈到最小粒度：再给一次机会，可能只是服务端抽了一下
+    match complete(client, config, map_prompt(text, label), max_tokens).await {
+        Ok(extract) => (extract, 0),
+        Err(error) => {
+            logging::error(format!("{label} 最终失败（{chars} 字符）：{error:#}"));
+            (String::new(), 1)
+        }
+    }
+}
+
 /// 汇总各块要点、生成最终纪要的提示词：用户提示词 + 各片段要点。
+/// 合并提示词：把相邻几段要点压成一段更短的要点。
+///
+/// 只在 `condense()` 里用 —— 片段多到要点总量超过汇总上限时，
+/// 先把它们两两合并，避免最终请求撑爆模型上下文。
+fn merge_prompt(group: &[String]) -> String {
+    let joined = group
+        .iter()
+        .enumerate()
+        .map(|(index, item)| format!("【要点 {}】\n{item}", index + 1))
+        .collect::<Vec<_>>()
+        .join("\n\n");
+    format!(
+        "下面是同一份录音中相邻几段的内容要点。请把它们合并成一段更简洁的要点，\
+保留其中的事实、数字、名称与结论，去掉重复内容。\n\
+只输出合并后的要点，不要输出解释。\n\n{joined}"
+    )
+}
+
+/// 汇总生成最终纪要的提示词：用户提示词 + 各片段要点。
 fn reduce_prompt(instruction: &str, extracts: &[String]) -> String {
     let joined = extracts
         .iter()
@@ -833,6 +1018,18 @@ mod tests {
         );
     }
 
+    /// 合并提示词要把组里每段要点都带上，否则合并会丢内容。
+    #[test]
+    fn merge_prompt_keeps_every_item() {
+        let group = vec!["要点甲".to_string(), "要点乙".to_string(), "要点丙".to_string()];
+        let prompt = merge_prompt(&group);
+        assert!(prompt.contains("【要点 1】\n要点甲"));
+        assert!(prompt.contains("【要点 2】\n要点乙"));
+        assert!(prompt.contains("【要点 3】\n要点丙"));
+        // 要求保留事实/数字/名称，否则合并会退化成「几句话的空壳」
+        assert!(prompt.contains("数字"));
+    }
+
     /// 默认提示词必须能处理「不是会议」的音频 —— 只认会议格式的话，
     /// 课程 / 演讲会被模型整篇回成「无」，用户完全分不清是模型偷懒还是没内容。
     #[test]
@@ -853,13 +1050,16 @@ mod tests {
     #[test]
     fn empty_content_hint_points_at_the_real_cause() {
         let truncated = json!({"choices": [{"message": {"content": ""}, "finish_reason": "length"}]});
-        assert!(empty_content_hint(&truncated, "length").contains("长度上限"));
+        // 「长度截断」要指向可调的参数，而不是让用户去换模型
+        let hint = empty_content_hint(&truncated, "length", 1024);
+        assert!(hint.contains("1024"), "提示里要带上当前上限：{hint}");
+        assert!(hint.contains("单次输出上限"), "要指向设置项：{hint}");
 
         let reasoning = json!({"choices": [{"message": {"content": "", "reasoning_content": "想…"}}]});
-        assert!(empty_content_hint(&reasoning, "stop").contains("推理"));
+        assert!(empty_content_hint(&reasoning, "stop", 8192).contains("推理"));
 
         let unexplained = json!({"choices": [{"message": {"content": ""}}]});
-        assert!(empty_content_hint(&unexplained, "stop").contains("空内容"));
+        assert!(empty_content_hint(&unexplained, "stop", 8192).contains("空内容"));
     }
 
     /// 桌面端只显示一句「哪类问题」，不要把整段响应体糊上去 ——
@@ -942,6 +1142,37 @@ mod tests {
 
         // 转写本身就很短：纪要短是正常的，不该触发重试
         assert!(!looks_empty(shell, 100));
+    }
+
+    /// 劈半是「某段失败也不丢内容」的兜底手段，不能丢字、不能把句子劈断。
+    #[test]
+    fn splitting_in_half_keeps_every_character() {
+        let text = "第一行内容\n第二行内容\n第三行内容\n第四行内容";
+        let (left, right) = split_in_half(text);
+        assert!(!left.is_empty() && !right.is_empty());
+        // 拼回去要和原文一致（只差被 trim 掉的空白）
+        assert_eq!(format!("{left}\n{right}"), text);
+        // 优先在换行处断开
+        assert!(!left.ends_with("行内"), "不该把一行劈成两截：{left}");
+        assert!(left.starts_with("第一行"));
+
+        // 单行没换行也要能劈开
+        let one_line = "字".repeat(1000);
+        let (a, b) = split_in_half(&one_line);
+        assert_eq!(a.chars().count(), 500);
+        assert_eq!(b.chars().count(), 500);
+
+        // 两边长度大体相当
+        let (a, b) = split_in_half(&"汉".repeat(600));
+        assert!(a.chars().count() >= 250 && b.chars().count() >= 250);
+    }
+
+    /// 劈半有最小粒度：否则「一直失败」会变成无限递归。
+    #[test]
+    fn the_split_floor_is_lower_than_a_chunk() {
+        assert!(MIN_SPLIT_CHARS < CHUNK_SIZE);
+        // 6000 → 3000 → 1500 → 750（低于 800 就停），最多 3 层
+        assert!(CHUNK_SIZE / 2 / 2 / 2 < MIN_SPLIT_CHARS);
     }
 
     #[test]

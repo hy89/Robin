@@ -212,6 +212,56 @@ export default function SettingsView() {
                 </div>
               </div>
             </details>
+
+            {/*
+              长文案的处理方式：并发 / 间隔 / 输出上限。
+              这三项以前错放在「语音识别」下 —— 它们管的是大模型请求，跟 ASR 无关。
+            */}
+            <div className="grid grid-cols-2 gap-4">
+              <Field label="摘要并发数">
+                <input
+                  type="number"
+                  min={1}
+                  max={10}
+                  value={config.summary_concurrency}
+                  onChange={(e) =>
+                    update("summary_concurrency", Number(e.target.value) || 1)
+                  }
+                  className="w-full rounded-lg border border-slate-200 px-3 py-2 text-sm outline-none focus:border-indigo-400"
+                />
+              </Field>
+              <Field label="请求间隔（毫秒）">
+                <input
+                  type="number"
+                  min={0}
+                  step={50}
+                  value={config.summary_interval_ms}
+                  onChange={(e) =>
+                    update("summary_interval_ms", Number(e.target.value) || 0)
+                  }
+                  className="w-full rounded-lg border border-slate-200 px-3 py-2 text-sm outline-none focus:border-indigo-400"
+                />
+              </Field>
+            </div>
+
+            <Field label="单次输出上限（token）">
+              <input
+                type="number"
+                min={256}
+                step={1024}
+                value={config.summary_max_tokens}
+                onChange={(e) =>
+                  update("summary_max_tokens", Number(e.target.value) || 8192)
+                }
+                className="w-full rounded-lg border border-slate-200 px-3 py-2 text-sm outline-none focus:border-indigo-400"
+              />
+              <p className="mt-1.5 text-xs text-slate-400">
+                每次请求最多让模型输出多少 token，默认 8192。
+                会「先想后说」的模型（先输出推理过程再写正文）要留足空间 ——
+                太小的话 token 全被推理吃掉、正文为空，会报「模型输出被上限截断」。
+                报这个错就调到 16384 或更高（上限以模型为准）。
+              </p>
+            </Field>
           </div>
         </section>
 
@@ -245,33 +295,6 @@ export default function SettingsView() {
                 )}
               </div>
             </Field>
-
-            <div className="grid grid-cols-2 gap-4">
-              <Field label="摘要并发数">
-                <input
-                  type="number"
-                  min={1}
-                  max={10}
-                  value={config.summary_concurrency}
-                  onChange={(e) =>
-                    update("summary_concurrency", Number(e.target.value) || 1)
-                  }
-                  className="w-full rounded-lg border border-slate-200 px-3 py-2 text-sm outline-none focus:border-indigo-400"
-                />
-              </Field>
-              <Field label="请求间隔（毫秒）">
-                <input
-                  type="number"
-                  min={0}
-                  step={50}
-                  value={config.summary_interval_ms}
-                  onChange={(e) =>
-                    update("summary_interval_ms", Number(e.target.value) || 0)
-                  }
-                  className="w-full rounded-lg border border-slate-200 px-3 py-2 text-sm outline-none focus:border-indigo-400"
-                />
-              </Field>
-            </div>
 
             {info && (!info.executable_exists || !info.model_exists) && (
               <p className="rounded-lg bg-amber-50 px-3 py-2 text-xs text-amber-700">

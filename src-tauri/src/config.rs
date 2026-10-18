@@ -88,6 +88,14 @@ pub struct AppConfig {
     /// 相邻摘要请求之间的最小间隔（毫秒），用于遵守接口 RPM 限制（默认 300）。
     #[serde(default = "default_summary_interval_ms")]
     pub summary_interval_ms: u64,
+    /// 单次请求的**输出**上限（token）。
+    ///
+    /// 这个值以前是写死的：分段提取 1024、最终成文 8192。1024 对「会先输出推理过程」
+    /// 的模型来说根本不够 —— token 全被推理吃掉，正文为空、`finish_reason` 是 `length`，
+    /// 用户看到的就是「第 6/10 段关键信息提取失败：模型输出被长度上限截断」。
+    /// 现在做成参数，模型偏保守时用户自己调大即可。
+    #[serde(default = "default_summary_max_tokens")]
+    pub summary_max_tokens: u32,
     /// 运行日志保留天数（默认 7）。日志落在安装目录下的 `logs/`。
     #[serde(default = "default_log_retention_days")]
     pub log_retention_days: u64,
@@ -99,6 +107,12 @@ pub fn default_summary_concurrency() -> usize {
 
 pub fn default_summary_interval_ms() -> u64 {
     300
+}
+
+/// 默认输出上限。8192 足够容纳「推理过程 + 一段像样的纪要」，
+/// 又不至于超出大多数模型的 max output 限制。
+pub fn default_summary_max_tokens() -> u32 {
+    8192
 }
 
 pub fn default_log_retention_days() -> u64 {
@@ -145,6 +159,7 @@ impl Default for AppConfig {
             capture_system: default_capture_system(),
             summary_concurrency: default_summary_concurrency(),
             summary_interval_ms: default_summary_interval_ms(),
+            summary_max_tokens: default_summary_max_tokens(),
             log_retention_days: default_log_retention_days(),
         }
     }

@@ -23,6 +23,8 @@ export interface AppConfig {
   capture_system: boolean;
   summary_concurrency: number;
   summary_interval_ms: number;
+  /** 单次请求的输出上限（token）。会「先想后说」的模型要留足空间，否则正文可能为空。 */
+  summary_max_tokens: number;
   /** 运行日志保留天数（默认 7）。日志落在安装目录下的 `logs/`。 */
   log_retention_days: number;
 }
