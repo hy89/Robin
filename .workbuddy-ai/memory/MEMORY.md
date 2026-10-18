@@ -1,5 +1,22 @@
 # Robin / 知更鸟 — 项目长期记忆
 
+## 版本基线
+
+**v0.1.0（2026-10-18）= 第一个可正常使用的版本**，已打 annotated tag 并推到
+`https://github.com/hy89/Robin.git`。此后的改动以它为对照。
+版本号保持 0.1.0（与 package.json / Cargo.toml 一致），不要为了「1.0」而改。
+
+文档分工（别再把构建细节写回 README）：
+
+| 文件 | 给谁 |
+|---|---|
+| `README.md` | 用户：功能 / 设备 / 怎么用 / 数据位置 / 已知限制 / 路线 |
+| `docs/开发与打包.md` | 开发：环境、跑起来、打包四变体、CUDA 限制、坑、目录结构 |
+| `docs/CHANGELOG.md` | 每个版本能做什么、修了什么 |
+| `docs/development-log.md` | 每个决策的理由 |
+| `docs/TODO.md` | 还没做的（含验收标准） |
+| `session.md` | 交接说明 + 已知的坑 |
+
 ## 本机开发环境（这台机器上的固定事实）
 
 - 仓库在 `F:\desktop\my_business\Robin`（**项目侧产物全在 F 盘**：`node_modules`、`src-tauri/target`、`dist`）
