@@ -36,7 +36,10 @@
       "icons/icon.icns",
       "icons/icon.ico"
     ],
-    "externalBin": ["binaries/llama-funasr-sensevoice"],
+    "externalBin": [
+      "binaries/llama-funasr-sensevoice",
+      "binaries/llama-funasr-sensevoice-avx2"
+    ],
     "resources": {
       "resources/models/*": "models/",
       "resources/meta/*": "meta/"

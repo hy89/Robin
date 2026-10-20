@@ -1699,3 +1699,24 @@ let level = 1 + line.chars().take_while(|c| *c == '#').count(); // 错：## → 
 
 所以真正的修法是两层：给足预算（8192）+ 万一还是失败就劈半。
 `split_in_half` 有两个单测守着：拼回去不能丢字、不能把一行劈成两截。
+
+---
+
+## AVX2 引擎（2026-10-19）
+
+**背景**：排查「Fun-ASR-Nano 为什么这么慢」时发现，慢的不是模型，而是官方的
+**通用 CPU 构建**（`windows-x64.zip` 里的 1.5 MB exe）：同一段 183 秒音频，
+通用构建要 40 多秒，AVX2 构建只要 10 秒。官方另有一个 `windows-x64-avx2.zip`，
+但默认包没带。
+
+**为什么默认用 AVX2**：
+
+- 183 秒音频：AVX2 **10.0s**，Intel 核显 Vulkan **9.6s** —— 基本持平，且不依赖显卡驱动。
+- 通用 CPU 构建慢 4~5 倍，作为兜底仍然保留。
+- 不支持的 CPU 上直接跳过 AVX2（AVX2 指令会触发非法指令，不能靠「试一次失败」）。
+
+**打包**：所有变体都带 `llama-funasr-sensevoice-avx2.exe`（约 1.7 MB），
+`auto` 顺序 **AVX2 → CUDA → Vulkan → CPU**；设置页在 CPU 不支持时不显示 AVX2。
+
+**顺带纠正**：之前「Vulkan 21.1s / CPU 106.1s」里的 CPU 是通用构建，
+不能代表 AVX2；「Nano 比 SenseVoice 慢 4 倍」也主要是构建差异，不是模型差异。

@@ -5,7 +5,8 @@
   "bundle": {
     "externalBin": [
       "binaries/llama-funasr-sensevoice",
-      "binaries/llama-funasr-sensevoice-vulkan"
+      "binaries/llama-funasr-sensevoice-vulkan",
+      "binaries/llama-funasr-sensevoice-avx2"
     ]
   }
 }

@@ -6,11 +6,39 @@
 
 ---
 
+## 2026-10-19
+
+### 16. 评估 Qwen3-ASR 是否值得替换 SenseVoice
+
+**动机**：嘈杂会议音频下 SenseVoiceSmall 漏识别严重。Qwen3-ASR（0.6B）在远场、
+多语种、中英混说上明显更强，还支持 `--prompt` 做术语 / 人名偏置。
+`antirez/qwen-asr` 是它的纯 C 实现（代码 MIT、模型 Apache-2.0），CPU 走 AVX/NEON，
+作者实测分段离线 9.6× 实时。
+
+**先只做质量对照，不做移植**：用上游 `Qwen/Qwen3-ASR-0.6B`（Python + transformers）
+跑 `testdata/caoza.m4a` 与 2~3 段真实会议录音，和当前 SenseVoice 输出逐句比对，
+看漏识、错字、人名术语是否明显改善。
+
+**已确认的落地障碍**（决定要不要真接之前先看这些）：
+
+- 体积：0.6B 权重 1.75 GiB（BF16），安装包会从 244 MB 涨到 2 GB 级；现在整套模型才 254 MB
+- 内存：常驻 2.77 GiB（encoder 转 F32 + decoder 融合权重）
+- Windows：qwen-asr 没有任何 Windows 路径（pthread / mmap / getopt / Makefile），
+  接进来要自己维护一个 fork，约 2~3 天
+- 时间戳：`qwen_transcribe()` 只返回纯文本，没有句级 start/end；
+  Robin 的分段视图与 map-reduce 纪要都依赖时间戳，得自己做 VAD 切段再逐段调用
+- 速度：自回归解码，x86 上预计慢于 SenseVoice 的 CTC（当前 AVX2 17.5× 实时）
+
+**验收**：产出一份对照表（同一段音频，两个引擎的文本 + 明显错误数）。
+只有质量提升足够大、且体积 / 内存能接受时，才进入移植评估。
+
+---
+
 ## 2026-10-18
 
 ### 15. CUDA 加速变体（覆盖 GTX 10/16 系与 RTX 20 系）
 
-**动机**：目前对外只发**通用版**（CPU + Vulkan）。CUDA 变体的打包链路是通的
+**动机**：目前对外只发**通用版**（AVX2 + Vulkan + CPU）。CUDA 变体的打包链路是通的
 （`npm run build:cuda`、`tauri.cuda.conf.json`、cuBLAS 与 NVIDIA 许可都已就位），
 但**官方构建只含计算能力 8.6 的机器码**，只有 RTX 30 / 40 系能用。
 GTX 10 / 16 系与 RTX 20 系装上去会退回 CPU（实测 GTX 1060 报
@@ -367,7 +395,7 @@ CUDA / Vulkan 这类**特定版本**保留括号后缀，通用版作为默认�
 | 中文识别质量 | 会议场景：远场、口音、多人、中英混说 |
 | 运行方式 | 能本地跑吗？要不要 Python / GPU？有没有 ONNX / GGUF / C++ 这种**能随包分发**的形态 |
 | 体积与显存 | 能不能守住「模型随安装包自带、不做首次下载」这条约束（现在整套 244 MB，模型占 254 MB 里的绝大部分） |
-| 推理速度 | 和现在的基线比：3 分钟音频 Vulkan 21.1s / CPU 106.1s |
+| 推理速度 | 和现在的基线比：3 分钟音频 AVX2 10.0s / Vulkan 9.6s（旧便携 CPU 构建 106.1s） |
 | 许可 | 能否商用 + 能否再分发（现在的 SenseVoice 是 FunASR Model License） |
 | 工程改动 | 现有的后端抽象（`asr.rs` 的 `Backend` / `engine_candidates` / `RunInfo`）能不能直接承载 |
 

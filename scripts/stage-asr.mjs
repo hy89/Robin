@@ -11,7 +11,8 @@
  * 每个变体由若干 `engines` 组成，每项 `{ slug, target, candidates }`：
  * 从 `candidates` 里挑第一个存在的构建，拷成 `binaries/<target>-<triple><.exe>`。
  * 单变体包（cpu / vulkan / cuda）的主引擎 target 都是 `llama-funasr-sensevoice`，
- * 与基座 tauri.conf.json 的 externalBin 对齐；通用包再多带一个 `-vulkan` 引擎。
+ * 与基座 tauri.conf.json 的 externalBin 对齐；每个变体再额外带一个 `-avx2` 引擎
+ * （CPU 支持 AVX2 时优先用它，比通用 CPU 构建快数倍），通用包还多带一个 `-vulkan` 引擎。
  *
  * 同时把「本包内置哪些后端」写进 `resources/meta/asr-engines.json`：
  * 主引擎的文件名不带后端后缀，运行时光看文件认不出它是 CPU 还是 CUDA 构建，
@@ -57,21 +58,38 @@ const PRIMARY_TARGET = "llama-funasr-sensevoice";
 
 /** 各变体源目录里可能出现的构建文件名，按优先级排列。 */
 const CPU_NAMES = ["llama-funasr-sensevoice.exe", "llama-funasr-sensevoice"];
+const AVX2_NAMES = ["llama-funasr-sensevoice-avx2.exe", "llama-funasr-sensevoice-avx2"];
 const VULKAN_NAMES = ["llama-funasr-sensevoice-gpu.exe", "llama-funasr-sensevoice-vulkan.exe"];
 const CUDA_NAMES = ["llama-funasr-sensevoice-cuda.exe", "llama-funasr-sensevoice-gpu-cuda.exe"];
+
+/** 所有变体共用的 AVX2 引擎：现代 CPU 上比通用 CPU 构建快 4~5 倍。 */
+const AVX2_ENGINE = {
+  slug: "avx2",
+  target: `${PRIMARY_TARGET}-avx2`,
+  candidates: AVX2_NAMES,
+};
 
 const VARIANTS = {
   cpu: {
     label: "CPU",
-    engines: [{ slug: "cpu", target: PRIMARY_TARGET, candidates: CPU_NAMES }],
+    engines: [
+      AVX2_ENGINE,
+      { slug: "cpu", target: PRIMARY_TARGET, candidates: CPU_NAMES },
+    ],
   },
   vulkan: {
     label: "Vulkan（核显 / 通用 GPU）",
-    engines: [{ slug: "vulkan", target: PRIMARY_TARGET, candidates: VULKAN_NAMES }],
+    engines: [
+      AVX2_ENGINE,
+      { slug: "vulkan", target: PRIMARY_TARGET, candidates: VULKAN_NAMES },
+    ],
   },
   cuda: {
     label: "CUDA（NVIDIA 独显）",
-    engines: [{ slug: "cuda", target: PRIMARY_TARGET, candidates: CUDA_NAMES }],
+    engines: [
+      AVX2_ENGINE,
+      { slug: "cuda", target: PRIMARY_TARGET, candidates: CUDA_NAMES },
+    ],
     // CUDA 版 exe 是动态链接的，必须带上 cuBLAS 运行库，否则目标机启动即失败
     // （缺 DLL → 0xc0000135）。版本号随 CUDA 版本变（cublas64_13.dll 等），用前缀匹配。
     dlls: /^cublas.*\.dll$/i,
@@ -84,10 +102,11 @@ const VARIANTS = {
       "这些显卡请改用通用版 / Vulkan 版。",
   },
   universal: {
-    label: "通用（CPU + Vulkan 自动；Vulkan 覆盖核显与绝大多数独显）",
+    label: "通用（AVX2 / Vulkan / CPU 自动；AVX2 优先，Vulkan 覆盖核显与绝大多数独显）",
     engines: [
-      { slug: "cpu", target: PRIMARY_TARGET, candidates: CPU_NAMES },
+      AVX2_ENGINE,
       { slug: "vulkan", target: `${PRIMARY_TARGET}-vulkan`, candidates: VULKAN_NAMES },
+      { slug: "cpu", target: PRIMARY_TARGET, candidates: CPU_NAMES },
     ],
   },
 };

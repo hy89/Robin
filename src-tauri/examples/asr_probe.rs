@@ -2,13 +2,13 @@
 //!
 //! 用来验证「多引擎候选」这条链路，不用开界面：
 //!
-//! - 通用包（主引擎 CPU + `-vulkan.exe`）→ `auto` 应选中 Vulkan，并认出显卡型号
-//! - CUDA 包（显卡架构不匹配时）→ `auto` 先试 CUDA 失败，最后落到 CPU
+//! - 通用包（主引擎 CPU + `-vulkan.exe` + `-avx2.exe`）→ `auto` 应选中 AVX2
+//! - 指定 `vulkan` / `cuda` 时验证 GPU 路径
 //!
-//! 用法：`cargo run --example asr_probe -- <资源目录> <音频文件> [auto|cpu|vulkan|cuda]`
+//! 用法：`cargo run --example asr_probe -- <资源目录> <音频文件> [auto|avx2|cpu|vulkan|cuda]`
 //!
 //! 资源目录里应有 `llama-funasr-sensevoice.exe`（必需）与 `models/*.gguf`；
-//! 通用包还会多一个 `llama-funasr-sensevoice-vulkan.exe`。音频要能被 FunASR 直接读（wav/mp3/flac）。
+//! 通用包还会多一个 `llama-funasr-sensevoice-vulkan.exe` 与 `-avx2.exe`。
 
 use robin_lib::asr::AsrRunner;
 use robin_lib::config;
@@ -18,7 +18,7 @@ fn main() {
     let mut args = std::env::args().skip(1);
     let (Some(dir), Some(audio)) = (args.next(), args.next()) else {
         eprintln!(
-            "用法：cargo run --example asr_probe -- <资源目录> <音频文件> [auto|cpu|vulkan|cuda]"
+            "用法：cargo run --example asr_probe -- <资源目录> <音频文件> [auto|avx2|cpu|vulkan|cuda]"
         );
         std::process::exit(2);
     };

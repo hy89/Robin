@@ -14,9 +14,9 @@
 | | |
 |---|---|
 | 安装包 | `Robin_0.1.0_x64-setup.exe`（244 MiB） |
-| 内置引擎 | CPU + Vulkan 双引擎，运行期自动挑 |
+| 内置引擎 | AVX2 + Vulkan + CPU 三引擎，运行期自动挑 |
 | 支持系统 | Windows 10 / 11 x64 |
-| 质量基线 | `cargo test --lib` **151 passed** · `cargo check --all-targets` **0 warning** |
+| 质量基线 | `cargo test --lib` **152 passed** · `cargo check --all-targets` **0 warning** |
 | 交付日期 | 2026-10-18 |
 
 ---
@@ -31,7 +31,8 @@
 
 ### 转写（本地、离线）
 - FunASR / SenseVoiceSmall + FSMN-VAD，模型随包自带
-- **自动挑后端**：独显 → 核显 → CPU，挑第一个能用的
+- **自动挑后端**：AVX2 → CUDA → Vulkan → CPU，挑第一个能用的
+  （AVX2 不依赖显卡驱动，现代 CPU 上比通用 CPU 构建快 4~5 倍；想用显卡可在设置里手动选）
 - 界面显示这一轮**实际用了哪个后端、哪块卡、花了多久**
 - 转写过程中可**随时中断**，不会把半成品写成结果
 
@@ -71,18 +72,17 @@
 | macOS | ❌ 未实现（系统声音采集缺方案） |
 | Linux | ❌ 未实现 |
 
-### 显卡（只影响转写**速度**，不影响能不能用）
+### 推理引擎（只影响转写**速度**，不影响能不能用）
 
-| 你的显卡 | 结果 |
+| 引擎 | 什么时候用 |
 |---|---|
-| NVIDIA RTX 30 / 40 系 | 走 Vulkan（核显 / 独显都算） |
-| NVIDIA GTX 10 / 16 系、RTX 20 系 | 走 Vulkan |
-| Intel / AMD 核显 | 走 Vulkan（需要可用的 Vulkan 驱动） |
-| AMD 独显 | 走 Vulkan |
-| 没有任何可用 GPU | 自动退回 CPU，能跑，慢一些 |
+| **AVX2** | 默认优先。要求 CPU 支持 AVX2（2013 年后的 Intel / AMD 基本都支持），不依赖显卡驱动 |
+| CUDA | 设置里手动选；NVIDIA RTX 30 / 40 系 |
+| Vulkan | 设置里手动选；核显与 A / N / Intel 独显都能用 |
+| CPU | 兜底。CPU 不支持 AVX2，或 AVX2 引擎文件缺失时自动用它 |
 
-**本机实测**（3 分钟音频，GTX 1060）：Vulkan **21.1s** / CPU **106.1s**，差 5 倍。
-具体哪块卡能用，看界面显示的「实际使用」。
+**本机实测**（183 秒音频，Intel 核显）：AVX2 **10.0s** / Vulkan **9.6s**；
+通用 CPU 构建要慢 4~5 倍。具体跑在哪，看界面显示的「实际使用」。
 
 ### 音频设备
 

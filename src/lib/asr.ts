@@ -13,13 +13,22 @@
  * 把它标成「核显专用」是错的（N 卡走 Vulkan 也完全正常）。
  */
 const BACKEND_LABELS: Record<string, string> = {
+  avx2: "AVX2（CPU 向量加速，现代 CPU 首选）",
   cuda: "CUDA（NVIDIA 独显，RTX 30 / 40 系）",
   vulkan: "Vulkan（显卡通用：核显、A 卡、N 卡、Intel 都行）",
-  cpu: "CPU（纯软件，兼容性最好，速度最慢）",
+  cpu: "CPU（兼容模式，老 CPU 或排查用）",
 };
 
 /** 「自动」的尝试顺序，与后端 `asr.rs::engine_candidates` 保持一致。 */
-const AUTO_ORDER = ["cuda", "vulkan", "cpu"];
+const AUTO_ORDER = ["avx2", "cuda", "vulkan", "cpu"];
+
+/** 自动顺序里的短名，避免出现 `VULKAN` 这种全大写。 */
+const BACKEND_SHORT: Record<string, string> = {
+  avx2: "AVX2",
+  cuda: "CUDA",
+  vulkan: "Vulkan",
+  cpu: "CPU",
+};
 
 /**
  * 按**本安装包实际内置的引擎**生成下拉选项。
@@ -37,7 +46,7 @@ export function backendOptions(availableBackends: string[] | undefined) {
   const slugs = AUTO_ORDER.filter((slug) => slug === "cpu" || has(slug));
   const auto =
     slugs.length > 1
-      ? `自动（依次尝试 ${slugs.map((slug) => slug.toUpperCase()).join(" → ")}）`
+      ? `自动（依次尝试 ${slugs.map((slug) => BACKEND_SHORT[slug] ?? slug).join(" → ")}）`
       : "自动";
   return [
     { value: "auto", label: auto },

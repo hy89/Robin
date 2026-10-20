@@ -288,6 +288,12 @@ export default function SettingsView() {
                   各版本用的是同一个模型（SenseVoiceSmall），差别只在推理引擎 ——
                   换版本不用重新下载模型。
                 </p>
+                {info?.available_backends.includes("avx2") && (
+                  <p className="text-xs text-slate-400">
+                    AVX2 是 CPU 的向量指令集加速。核显机器上它通常比 Vulkan 更快，
+                    所以「自动」会先试它；CPU 不支持 AVX2 时这里不会出现该选项。
+                  </p>
+                )}
                 {info?.available_backends.includes("cuda") && (
                   <p className="rounded-lg bg-amber-50 px-3 py-2 text-xs text-amber-700">
                     {CUDA_CAVEAT}

@@ -39,6 +39,8 @@ pub struct Transcript {
 /// ASR 推理后端。
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize)]
 pub enum Backend {
+    /// AVX2 向量化的 CPU 构建。比通用 CPU 构建快数倍，但要求 CPU 支持 AVX2。
+    Avx2,
     Cpu,
     Vulkan,
     Cuda,
@@ -71,6 +73,7 @@ impl RunInfo {
 impl Backend {
     pub fn label(&self) -> &'static str {
         match self {
+            Backend::Avx2 => "AVX2",
             Backend::Cpu => "CPU",
             Backend::Vulkan => "Vulkan",
             Backend::Cuda => "CUDA",
@@ -80,6 +83,7 @@ impl Backend {
     /// 后端在文件名与打包清单里的标识（`*-vulkan.exe` / `{"engines":["vulkan"]}`）。
     pub fn slug(&self) -> &'static str {
         match self {
+            Backend::Avx2 => "avx2",
             Backend::Cpu => "cpu",
             Backend::Vulkan => "vulkan",
             Backend::Cuda => "cuda",
@@ -89,6 +93,7 @@ impl Backend {
     /// 从 slug 还原后端；不认识就返回 `None`（清单是外部文件，不轻信）。
     fn from_slug(slug: &str) -> Option<Backend> {
         match slug {
+            "avx2" => Some(Backend::Avx2),
             "cpu" => Some(Backend::Cpu),
             "vulkan" => Some(Backend::Vulkan),
             "cuda" => Some(Backend::Cuda),
@@ -98,6 +103,8 @@ impl Backend {
 
     fn as_arg(&self) -> Option<&'static str> {
         match self {
+            // AVX2 是独立的 CPU 构建，没有 --backend 参数。
+            Backend::Avx2 => None,
             Backend::Cpu => None, // CPU 版无需 --backend
             Backend::Vulkan => Some("vulkan"),
             Backend::Cuda => Some("cuda"),
@@ -105,11 +112,30 @@ impl Backend {
     }
 }
 
-/// 候选执行文件清单，按优先级排列：`*-cuda.exe` → `*-vulkan.exe` → 主 exe。
+/// 当前 CPU 是否支持 AVX2。
 ///
-/// 顺序刻意是 **CUDA 在前**：NVIDIA 卡上 CUDA 是厂商原生路径（通常比 Vulkan 快），
-/// 而 Vulkan 覆盖更广、是兜底 —— 卡不匹配时后端会在**加载模型之前**快速失败，
-/// 所以「先试 CUDA」的成本只有一次进程启动，不是一整套推理。
+/// AVX2 构建用了 `vfmadd` / `ymm` 指令，在不支持的 CPU 上会直接触发非法指令
+/// （进程崩溃），而不是像 GPU 后端那样「加载模型前快速失败」。所以必须在
+/// 启动引擎之前判断，不支持就整条候选都不列出。
+#[cfg(any(target_arch = "x86", target_arch = "x86_64"))]
+pub fn avx2_supported() -> bool {
+    std::arch::is_x86_feature_detected!("avx2")
+}
+
+#[cfg(not(any(target_arch = "x86", target_arch = "x86_64")))]
+pub fn avx2_supported() -> bool {
+    false
+}
+
+/// 候选执行文件清单，按优先级排列：
+/// `*-avx2.exe` → `*-cuda.exe` → `*-vulkan.exe` → 主 exe。
+///
+/// **AVX2 排在最前**：它不依赖显卡驱动，实测与核显 Vulkan 基本持平
+/// （183 秒音频 10.0s vs 9.6s），但比通用 CPU 构建快 4~5 倍。
+/// 放在最前是为了让核显 / 无独显的机器也有稳定速度；CPU 不支持时整条跳过。
+///
+/// 其余顺序保持不变：NVIDIA 卡上 CUDA 是厂商原生路径，Vulkan 覆盖更广、是兜底。
+/// 卡不匹配时后端会在**加载模型之前**快速失败，所以多试一次的成本只有一次进程启动。
 ///
 /// 主 exe 的后端在打包时没有写进文件名，所以对它依次尝试 cuda / vulkan / cpu，
 /// 靠同样的「不匹配快速失败」挑出真正可用的那个。
@@ -120,11 +146,28 @@ pub fn engine_candidates(
     primary: &Path,
     exists: impl Fn(&Path) -> bool,
 ) -> Vec<(Backend, PathBuf)> {
+    engine_candidates_with_caps(resource_dir, primary, exists, avx2_supported())
+}
+
+/// 与 [`engine_candidates`] 相同，但显式传入 AVX2 能力，便于单测。
+fn engine_candidates_with_caps(
+    resource_dir: &Path,
+    primary: &Path,
+    exists: impl Fn(&Path) -> bool,
+    supports_avx2: bool,
+) -> Vec<(Backend, PathBuf)> {
     let mut candidates = Vec::new();
     let stem = primary
         .file_stem()
         .and_then(|value| value.to_str())
         .unwrap_or("llama-funasr-sensevoice");
+    // AVX2 是独立构建，只在 CPU 支持时列入候选。
+    if supports_avx2 {
+        let sibling = resource_dir.join(format!("{stem}-{}.exe", Backend::Avx2.slug()));
+        if exists(&sibling) {
+            candidates.push((Backend::Avx2, sibling));
+        }
+    }
     // 通用包把 GPU 构建放在主 exe 旁边，名字带后端后缀；优先用它们。
     for backend in [Backend::Cuda, Backend::Vulkan] {
         let sibling = resource_dir.join(format!("{stem}-{}.exe", backend.slug()));
@@ -149,11 +192,14 @@ struct EnginesManifest {
     engines: Vec<String>,
 }
 
-/// 本安装包实际内置的引擎，按清单顺序（GPU 在前、CPU 兜底）。
+/// 本安装包实际内置的引擎，按清单顺序（AVX2 在前、CPU 兜底）。
 ///
 /// 主 exe 的文件名不带后端后缀（单变体包都叫 `llama-funasr-sensevoice.exe`），
 /// 光看文件认不出它是 CPU 还是 CUDA 构建，所以后端清单由打包脚本单独记一笔。
 /// 读不到或读不懂清单（例如没跑过 staging 的开发环境）就返回空，界面据此不显示这一行。
+///
+/// AVX2 引擎在清单里，但当前 CPU 不支持时**不对外暴露** —— 否则设置页会让用户
+/// 选一个一跑就崩的引擎。
 pub fn packaged_backends(resource_dir: &Path) -> Vec<Backend> {
     let Ok(raw) = std::fs::read_to_string(resource_dir.join(ENGINES_MANIFEST)) else {
         return Vec::new();
@@ -163,6 +209,7 @@ pub fn packaged_backends(resource_dir: &Path) -> Vec<Backend> {
             .engines
             .iter()
             .filter_map(|slug| Backend::from_slug(slug))
+            .filter(|backend| *backend != Backend::Avx2 || avx2_supported())
             .collect(),
         Err(_) => Vec::new(),
     }
@@ -215,6 +262,7 @@ impl AsrRunner {
         // 就是从点下按钮到出结果的全部等待时间。
         let started = Instant::now();
         let outcome = match self.backend.as_str() {
+            "avx2" => self.run_one(Backend::Avx2, &candidates, audio),
             "cpu" => self.run_one(Backend::Cpu, &candidates, audio),
             "vulkan" => self.run_one(Backend::Vulkan, &candidates, audio),
             "cuda" => self.run_one(Backend::Cuda, &candidates, audio),
@@ -606,6 +654,25 @@ mod tests {
         );
     }
 
+    /// AVX2 排在所有 GPU 候选之前；CPU 不支持时整条跳过。
+    #[test]
+    fn candidates_prefer_avx2_only_when_supported() {
+        let dir = Path::new("C:/pkg");
+        let primary = dir.join("llama-funasr-sensevoice.exe");
+        let avx2 = dir.join("llama-funasr-sensevoice-avx2.exe");
+        let exists = |path: &Path| path == avx2.as_path() || path == primary.as_path();
+
+        let supported = engine_candidates_with_caps(dir, &primary, exists, true);
+        assert_eq!(supported[0], (Backend::Avx2, avx2.clone()));
+        assert_eq!(supported.len(), 4); // avx2 + 主 exe 的 cuda / vulkan / cpu
+
+        let unsupported = engine_candidates_with_caps(dir, &primary, exists, false);
+        assert!(unsupported
+            .iter()
+            .all(|(backend, _)| *backend != Backend::Avx2));
+        assert_eq!(unsupported.len(), 3);
+    }
+
     /// 通用包：`*-vulkan.exe` 排在主 exe 之前，GPU 能用就不回退到 CPU。
     #[test]
     fn candidates_prefer_gpu_sibling_over_primary() {
@@ -660,7 +727,12 @@ mod tests {
 
     #[test]
     fn backend_slugs_roundtrip() {
-        for backend in [Backend::Cpu, Backend::Vulkan, Backend::Cuda] {
+        for backend in [
+            Backend::Avx2,
+            Backend::Cpu,
+            Backend::Vulkan,
+            Backend::Cuda,
+        ] {
             assert_eq!(Backend::from_slug(backend.slug()), Some(backend));
         }
         // 清单是外部文件，不认识的 slug 要被忽略而不是 panic。
