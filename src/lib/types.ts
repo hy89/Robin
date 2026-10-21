@@ -3,9 +3,12 @@ export type Provider = "OpenAiCompatible" | "Anthropic";
 
 export interface AppConfig {
   storage_dir: string;
-  asr_executable: string;
+  asr_vad_exe: string;
+  asr_tokens: string;
   /** auto / cpu / vulkan / cuda */
   asr_backend: string;
+  /** `sensevoice`（快速，随包）/ `qwen3`（准确，按需下载）。 */
+  asr_engine: string;
   asr_model: string;
   asr_vad: string;
   provider: Provider;
@@ -50,6 +53,14 @@ export interface AsrInfo {
   available_backends: string[];
   model: string;
   model_exists: boolean;
+}
+
+/** Qwen3 模型的下载状态（后端 `qwen3_status` 的返回）。 */
+export interface Qwen3Status {
+  installed: boolean;
+  bytes: number;
+  total: number;
+  dir: string;
 }
 
 /** 与 Rust 侧 `asr::Segment` 对齐。 */

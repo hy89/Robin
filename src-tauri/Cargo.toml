@@ -34,6 +34,10 @@ rusqlite = { version = "0.40.2", features = ["bundled"] }
 # 只留 ISO BMFF（mp4/m4a/m4s）+ AAC 解码 + PCM 回退，避免白背一堆解码器。
 symphonia = { version = "0.6", default-features = false, features = ["isomp4", "aac", "pcm"] }
 docx-rs = { version = "0.4.22", default-features = false }
+# 离线语音识别（SenseVoice / FireRed / Qwen3 等）。走 shared 链接，运行时需要
+# vendor/runtime/sherpa/lib 下的两个 DLL —— 静态链接会拉 1 GB 预编译库、
+# 且用 /MT 运行库与 Tauri 的 /MD 冲突（LNK4098）。
+sherpa-onnx = { version = "1.13", default-features = false, features = ["shared"] }
 
 [features]
 # 生产构建必须开这个 feature，否则 tauri 认为自己在 dev 模式，

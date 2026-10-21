@@ -10,11 +10,21 @@
 
 ### 转写
 
-- 新增 **AVX2 引擎**：同一个 SenseVoiceSmall 模型，换成 AVX2 编译目标。
-  实测 183 秒音频 **10.0s**（通用 CPU 构建约慢 4~5 倍）。
-- `auto` 顺序改为 **AVX2 → CUDA → Vulkan → CPU**。
-  AVX2 不依赖显卡驱动；CPU 不支持 AVX2 时自动隐藏该选项并跳过。
-- 所有打包变体都带 AVX2 引擎；通用版仍是 AVX2 + Vulkan + CPU。
+- **换推理运行时**：`llama-funasr-sensevoice` → sherpa-onnx，SenseVoice int8 进程内解码。
+  689 秒录音 **22.7 秒**（改造前 34.8 秒），22.7 分钟会议 **51.8 秒**。
+- **识别语言固定为中文**。原来运行时没有语言参数，SenseVoice 每个 VAD 段自己猜语言，
+  噪声段会猜成英文/日文/粤语 —— 同一段录音 11 段英文垃圾，现在 0 段。
+- **安装包从 825 MB 降到 252 MB**：不再有 CPU / Vulkan / CUDA / 通用四个变体，
+  只发一个 CPU 版。AVX2 由 onnxruntime 运行期自动分派，不用再单独出 `-avx2.exe`。
+- **新增可选「准确」模式**：Qwen3-ASR 0.6B，模型 987 MB 不随包，用户点了才下载。
+  中英混说的产品名（DeepSeek / GPT / Gemma / Groq）和标点明显更准，
+  代价是慢约 18 倍（22.7 分钟会议 15.5 分钟）。下载支持断点续传与双源切换。
+- 模型下载到 `<安装目录>\models\qwen3\`；卸载时 NSIS 只删空目录，所以会保留，重装不用重下。
+
+### 移除
+
+- 删掉 AVX2 引擎与四个打包变体（`tauri.{cpu,vulkan,cuda,universal}.conf.json` 只留基座配置）。
+- 删掉设置页的「推理后端」选择器与 CUDA 架构提示 —— 只有一个后端了。
 
 ---
 

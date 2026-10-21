@@ -28,7 +28,9 @@
   },
   "bundle": {
     "active": true,
-    "targets": ["nsis"],
+    "targets": [
+      "nsis"
+    ],
     "icon": [
       "icons/32x32.png",
       "icons/128x128.png",
@@ -37,16 +39,17 @@
       "icons/icon.ico"
     ],
     "externalBin": [
-      "binaries/llama-funasr-sensevoice",
-      "binaries/llama-funasr-sensevoice-avx2"
+      "binaries/llama-funasr-vad"
     ],
     "resources": {
       "resources/models/*": "models/",
-      "resources/meta/*": "meta/"
+      "resources/runtime/*": "./"
     },
     "windows": {
       "nsis": {
-        "languages": ["SimpChinese"],
+        "languages": [
+          "SimpChinese"
+        ],
         "installMode": "currentUser",
         "installerIcon": "icons/icon.ico",
         "uninstallerIcon": "icons/icon.ico"

@@ -1148,11 +1148,11 @@ INSERT INTO meetings (directory, title, created_at, updated_at)
         }
     }
 
-    /// 一次「跑在 GTX 1060 的 Vulkan 后端上、耗时 21.1 秒」的转写。
+    /// 一次「跑在 CPU 上、耗时 21.1 秒」的转写。
     fn sample_run() -> asr::RunInfo {
         asr::RunInfo {
-            backend: asr::Backend::Vulkan,
-            device: Some("NVIDIA GeForce GTX 1060".into()),
+            backend: asr::Backend::Cpu,
+            device: None,
             secs: 21.1,
         }
     }
@@ -1173,11 +1173,8 @@ INSERT INTO meetings (directory, title, created_at, updated_at)
         assert_eq!(after.duration_secs, 42.5);
         // 实际后端与耗时都要落到清单里，详情页才有的显示
         assert_eq!(after.transcribe_secs, Some(21.1));
-        assert_eq!(after.asr_backend.as_deref(), Some("Vulkan"));
-        assert_eq!(
-            after.asr_device.as_deref(),
-            Some("NVIDIA GeForce GTX 1060")
-        );
+        assert_eq!(after.asr_backend.as_deref(), Some("CPU"));
+        assert_eq!(after.asr_device, None);
     }
 
     #[test]
@@ -1330,7 +1327,7 @@ INSERT INTO meetings (directory, title, created_at, updated_at)
 
         let manifest = read_manifest(&directory).unwrap().unwrap();
         assert_eq!(manifest.transcribe_secs, Some(21.1));
-        assert_eq!(manifest.asr_backend.as_deref(), Some("Vulkan"));
+        assert_eq!(manifest.asr_backend.as_deref(), Some("CPU"));
         assert_eq!(manifest.summary_secs, Some(8.3));
     }
 

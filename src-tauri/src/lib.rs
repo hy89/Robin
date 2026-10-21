@@ -8,6 +8,7 @@ pub mod export;
 pub mod history;
 pub mod logging;
 pub mod mix;
+pub mod model_download;
 pub mod recorder;
 pub mod session;
 mod summary;
@@ -90,22 +91,42 @@ fn save_config(app_config: config::AppConfig) -> Result<(), String> {
 #[tauri::command]
 fn asr_info() -> Result<AsrInfo, String> {
     let app_config = config::load().map_err(|error| error.to_string())?;
-    let resource_dir = config::resource_dir();
-    // 主引擎缺失但附加引擎在时，转写仍能跑，所以按候选清单判断「有没有引擎」。
-    let candidates = asr::engine_candidates(&resource_dir, &app_config.asr_executable, |path| {
-        path.is_file()
-    });
+    // 引擎是否就绪：VAD 工具 + 两个模型文件都在才算齐。
+    let executable_exists = app_config.asr_vad_exe.is_file()
+        && app_config.asr_model.is_file()
+        && app_config.asr_tokens.is_file();
     Ok(AsrInfo {
         backend_setting: app_config.asr_backend.clone(),
-        executable_exists: !candidates.is_empty(),
-        executable: app_config.asr_executable.display().to_string(),
-        available_backends: asr::packaged_backends(&resource_dir)
+        executable_exists,
+        executable: app_config.asr_vad_exe.display().to_string(),
+        available_backends: asr::packaged_backends()
             .iter()
             .map(|backend| backend.slug().to_string())
             .collect(),
         model_exists: app_config.asr_model.is_file(),
         model: app_config.asr_model.display().to_string(),
     })
+}
+
+/// Qwen3 模型是否已下载、占了多少字节。
+#[tauri::command]
+fn qwen3_status() -> model_download::Status {
+    model_download::status()
+}
+
+/// 下载 Qwen3 模型（可续传）。进度通过 `qwen3-progress` 事件推给界面，
+/// 全部完成后发 `qwen3-download-done`。
+#[tauri::command(async)]
+async fn qwen3_download<R: Runtime>(app: AppHandle<R>) -> Result<(), String> {
+    model_download::ensure(&app)
+        .await
+        .map_err(|error| format!("{error:#}"))
+}
+
+/// 删除已下载的模型，释放约 1 GB。
+#[tauri::command]
+fn qwen3_delete() -> Result<(), String> {
+    model_download::delete().map_err(|error| format!("{error:#}"))
 }
 
 /// 内置的会议纪要提示词。设置页的「恢复默认」用它填回输入框。
@@ -543,12 +564,16 @@ async fn run_asr<R: Runtime>(
     audio: &Path,
 ) -> Result<(asr::Transcript, asr::RunInfo), String> {
     let app_config = config::load().map_err(|error| format!("{error:#}"))?;
+    let engine = asr::Engine::from_slug(&app_config.asr_engine);
     let runner = AsrRunner {
-        executable: app_config.asr_executable.clone(),
-        backend: app_config.asr_backend.clone(),
-        model: app_config.asr_model.clone(),
+        vad_exe: app_config.asr_vad_exe.clone(),
         vad: app_config.asr_vad.clone(),
+        model: app_config.asr_model.clone(),
+        tokens: app_config.asr_tokens.clone(),
+        engine,
+        qwen3_dir: config::qwen3_dir(),
     };
+    logging::info(format!("识别引擎：{}", engine.label()));
     let prepared = audio::prepare_for_asr(audio).map_err(|error| {
         logging::error(format!("音频预处理失败（{}）：{error:#}", audio.display()));
         format!("{error:#}")
@@ -705,6 +730,22 @@ pub fn run() {
                 .map(default_log_dir)
                 .unwrap_or_else(|| config::exe_dir().join("logs"));
             logging::init(log_dir.clone(), retention);
+            // release 构建是 `panic = "abort"`：任何一处 panic 都会让进程直接消失，
+            // 界面上只表现为「卡一下然后没了」。装个钩子先把话写进日志，
+            // 至少下次能从日志里看到是哪个文件第几行崩的。
+            std::panic::set_hook(Box::new(|info| {
+                let where_ = info
+                    .location()
+                    .map(|l| format!("{}:{}:{}", l.file(), l.line(), l.column()))
+                    .unwrap_or_else(|| "未知位置".into());
+                let message = info
+                    .payload()
+                    .downcast_ref::<&str>()
+                    .map(|s| s.to_string())
+                    .or_else(|| info.payload().downcast_ref::<String>().cloned())
+                    .unwrap_or_else(|| "无法读取 panic 信息".into());
+                logging::error(format!("进程 panic（{where_}）：{message}"));
+            }));
             logging::info(format!(
                 "启动 Robin {} —— 安装目录 {}，日志目录 {}",
                 env!("CARGO_PKG_VERSION"),
@@ -721,6 +762,9 @@ pub fn run() {
             get_config,
             save_config,
             asr_info,
+            qwen3_status,
+            qwen3_download,
+            qwen3_delete,
             summary_prompt_default,
             app_paths,
             reveal_log_folder,

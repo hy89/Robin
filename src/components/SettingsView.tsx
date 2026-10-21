@@ -1,15 +1,25 @@
 import { useEffect, useState, type ReactNode } from "react";
 import { open } from "@tauri-apps/plugin-dialog";
+import { listen } from "@tauri-apps/api/event";
 import {
   appPaths,
   asrInfo,
   getConfig,
+  qwen3Delete,
+  qwen3Download,
+  qwen3Status,
   revealLogFolder,
   saveConfig,
   summaryPromptDefault,
 } from "../lib/api";
-import { backendOptions, CUDA_CAVEAT } from "../lib/asr";
-import type { AppConfig, AppPaths, AsrInfo, Provider } from "../lib/types";
+
+import type {
+  AppConfig,
+  AppPaths,
+  AsrInfo,
+  Provider,
+  Qwen3Status,
+} from "../lib/types";
 import DevicePicker from "./DevicePicker";
 
 const PROVIDERS: { value: Provider; label: string }[] = [
@@ -25,12 +35,65 @@ export default function SettingsView() {
   const [error, setError] = useState("");
   const [logError, setLogError] = useState("");
   const [openingLogs, setOpeningLogs] = useState(false);
+  const [qwen3, setQwen3] = useState<Qwen3Status | null>(null);
+  const [downloading, setDownloading] = useState(false);
+  const [progress, setProgress] = useState<{ downloaded: number; total: number; file: string } | null>(
+    null,
+  );
+  const [downloadError, setDownloadError] = useState("");
 
   useEffect(() => {
     getConfig().then(setConfig).catch((e) => setError(String(e)));
     asrInfo().then(setInfo).catch(() => setInfo(null));
     appPaths().then(setPaths).catch(() => setPaths(null));
+    qwen3Status().then(setQwen3).catch(() => setQwen3(null));
   }, []);
+
+  // 模型下载：进度走事件，完成后刷新状态并自动切到「准确」。
+  useEffect(() => {
+    const onProgress = listen<{ downloaded: number; total: number; file: string }>(
+      "qwen3-progress",
+      (event) => setProgress(event.payload),
+    );
+    const onDone = listen("qwen3-download-done", () => {
+      setDownloading(false);
+      setProgress(null);
+      qwen3Status().then((next) => {
+        setQwen3(next);
+        if (next.installed) {
+          setConfig((current) => (current ? { ...current, asr_engine: "qwen3" } : current));
+        }
+      });
+    });
+    return () => {
+      onProgress.then((unlisten) => unlisten());
+      onDone.then((unlisten) => unlisten());
+    };
+  }, []);
+
+  async function startDownload() {
+    setDownloadError("");
+    setDownloading(true);
+    setProgress({ downloaded: qwen3?.bytes ?? 0, total: qwen3?.total ?? 0, file: "" });
+    try {
+      await qwen3Download();
+    } catch (e) {
+      setDownloadError(String(e));
+      setDownloading(false);
+      setProgress(null);
+    }
+  }
+
+  async function removeModel() {
+    setDownloadError("");
+    try {
+      await qwen3Delete();
+      setQwen3(await qwen3Status());
+      setConfig((current) => (current ? { ...current, asr_engine: "sensevoice" } : current));
+    } catch (e) {
+      setDownloadError(String(e));
+    }
+  }
 
   async function openLogs() {
     setLogError("");
@@ -270,33 +333,99 @@ export default function SettingsView() {
           <h2 className="text-sm font-semibold text-slate-700">语音识别</h2>
 
           <div className="mt-4 space-y-4">
-            <Field label="推理后端">
-              <select
-                value={config.asr_backend}
-                onChange={(e) => update("asr_backend", e.target.value)}
-                className="w-full rounded-lg border border-slate-200 bg-white px-3 py-2 text-sm outline-none focus:border-indigo-400"
-              >
-                {backendOptions(info?.available_backends).map((b) => (
-                  <option key={b.value} value={b.value}>
-                    {b.label}
-                  </option>
-                ))}
-              </select>
+            <Field label="识别模式">
+              <div className="space-y-2">
+                {(
+                  [
+                    {
+                      value: "sensevoice",
+                      title: "快速（默认）",
+                      note: "22 分钟的会议约 50 秒转完。日常会议够用。",
+                      ready: true,
+                    },
+                    {
+                      value: "qwen3",
+                      title: "准确",
+                      note: qwen3?.installed
+                        ? "约慢 18 倍，中英夹杂的产品名与标点更准。"
+                        : "约慢 18 倍，中英夹杂的产品名与标点更准。首次使用需下载约 1 GB 模型。",
+                      ready: Boolean(qwen3?.installed),
+                    },
+                  ] as const
+                ).map((mode) => {
+                  const active = config.asr_engine === mode.value;
+                  return (
+                    <label
+                      key={mode.value}
+                      className={`flex items-start gap-3 rounded-xl border p-3 ${
+                        mode.ready
+                          ? "cursor-pointer border-slate-200 hover:border-indigo-300"
+                          : "border-slate-100 bg-slate-50"
+                      }`}
+                    >
+                      <input
+                        type="radio"
+                        name="asr-engine"
+                        className="mt-1"
+                        checked={active}
+                        disabled={!mode.ready}
+                        onChange={() => update("asr_engine", mode.value)}
+                      />
+                      <span>
+                        <span className="block text-sm text-slate-700">{mode.title}</span>
+                        <span className="block text-xs text-slate-400">{mode.note}</span>
+                      </span>
+                    </label>
+                  );
+                })}
+              </div>
 
-              <div className="mt-2 space-y-1.5">
-                <p className="text-xs text-slate-400">
-                  各版本用的是同一个模型（SenseVoiceSmall），差别只在推理引擎 ——
-                  换版本不用重新下载模型。
-                </p>
-                {info?.available_backends.includes("avx2") && (
-                  <p className="text-xs text-slate-400">
-                    AVX2 是 CPU 的向量指令集加速。核显机器上它通常比 Vulkan 更快，
-                    所以「自动」会先试它；CPU 不支持 AVX2 时这里不会出现该选项。
-                  </p>
+              <div className="mt-3 space-y-2">
+                {downloading && progress && (
+                  <div>
+                    <div className="h-1.5 w-full overflow-hidden rounded-full bg-slate-100">
+                      <div
+                        className="h-full bg-indigo-500 transition-[width]"
+                        style={{
+                          width: `${
+                            progress.total
+                              ? Math.min(100, (progress.downloaded / progress.total) * 100)
+                              : 0
+                          }%`,
+                        }}
+                      />
+                    </div>
+                    <p className="mt-1 text-xs text-slate-400">
+                      正在下载 {progress.file || "模型"}…
+                      {(progress.downloaded / 1024 / 1024).toFixed(0)} /{" "}
+                      {(progress.total / 1024 / 1024).toFixed(0)} MB
+                    </p>
+                  </div>
                 )}
-                {info?.available_backends.includes("cuda") && (
+
+                {!downloading && !qwen3?.installed && (
+                  <button
+                    type="button"
+                    onClick={startDownload}
+                    className="rounded-lg border border-indigo-200 bg-indigo-50 px-3 py-1.5 text-xs text-indigo-700 hover:bg-indigo-100"
+                  >
+                    下载「准确」模型（约 {((qwen3?.total ?? 0) / 1024 / 1024).toFixed(0)} MB）
+                  </button>
+                )}
+
+                {!downloading && qwen3?.installed && (
+                  <button
+                    type="button"
+                    onClick={removeModel}
+                    className="rounded-lg border border-slate-200 px-3 py-1.5 text-xs text-slate-500 hover:bg-slate-50"
+                  >
+                    删除模型（释放 {(qwen3.total / 1024 / 1024).toFixed(0)} MB）
+                  </button>
+                )}
+
+                {downloadError && (
                   <p className="rounded-lg bg-amber-50 px-3 py-2 text-xs text-amber-700">
-                    {CUDA_CAVEAT}
+                    下载失败：{downloadError}
                   </p>
                 )}
               </div>

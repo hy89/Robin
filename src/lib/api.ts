@@ -7,6 +7,7 @@ import type {
   ImportOutcome,
   MeetingDetail,
   MeetingSummary,
+  Qwen3Status,
   RecordingOptions,
   RecordingOutcome,
   RecordingSnapshot,
@@ -34,6 +35,15 @@ export const cancelJob = () => invoke<void>("cancel_job");
 
 /** 当前 ASR 运行信息（设置页自检用）。 */
 export const asrInfo = () => invoke<AsrInfo>("asr_info");
+
+/** Qwen3 模型的下载状态（不联网，只看磁盘）。 */
+export const qwen3Status = () => invoke<Qwen3Status>("qwen3_status");
+
+/** 下载 Qwen3 模型；进度走 `qwen3-progress` 事件。可重复调用，已下完的文件会跳过。 */
+export const qwen3Download = () => invoke<void>("qwen3_download");
+
+/** 删除已下载的 Qwen3 模型。 */
+export const qwen3Delete = () => invoke<void>("qwen3_delete");
 
 /** 内置的会议纪要提示词（设置页「恢复默认」用）。 */
 export const summaryPromptDefault = () =>

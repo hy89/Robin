@@ -31,6 +31,13 @@ pub fn resource_dir() -> PathBuf {
     RESOURCE_DIR.get().cloned().unwrap_or_else(exe_dir)
 }
 
+/// Qwen3 模型目录。放在安装目录下的 `models/qwen3/`：
+/// 卸载时 NSIS 只做非递归 `RMDir`（空了才删），这个子目录里还有文件，所以会保留下来；
+/// 重装后不用重新下载 1 GB。
+pub fn qwen3_dir() -> PathBuf {
+    resource_dir().join("models").join("qwen3")
+}
+
 /// 可执行文件所在目录，也就是**安装目录**（未注入资源目录时的回退）。
 ///
 /// 默认会议目录挂在它下面（见 `Default::default`），所以它必须是 ASCII ——
@@ -52,12 +59,20 @@ pub enum Provider {
 #[derive(Debug, Clone, Serialize, Deserialize)]
 pub struct AppConfig {
     pub storage_dir: PathBuf,
-    /// FunASR 可执行文件（随安装包分发，每个变体只带一个）。
-    pub asr_executable: PathBuf,
-    /// ASR 后端：`auto`（自动探测）/ `cpu` / `vulkan` / `cuda`。
+    /// VAD 可执行文件（`llama-funasr-vad.exe`），只用来出切分边界。
+    #[serde(default)]
+    pub asr_vad_exe: PathBuf,
+    /// ASR 后端：`auto`（自动探测）/ `cpu`。
     #[serde(default = "default_asr_backend")]
     pub asr_backend: String,
+    /// 识别模式：`sensevoice`（快速，随包）/ `qwen3`（准确，按需下载）。
+    #[serde(default = "default_asr_engine")]
+    pub asr_engine: String,
+    /// SenseVoice int8 的 ONNX 权重。
     pub asr_model: PathBuf,
+    /// SenseVoice 词表。
+    #[serde(default)]
+    pub asr_tokens: PathBuf,
     pub asr_vad: PathBuf,
     pub provider: Provider,
     pub api_base_url: String,
@@ -144,9 +159,11 @@ impl Default for AppConfig {
                 .get()
                 .cloned()
                 .unwrap_or_else(|| exe_dir().join("Meetings")),
-            asr_executable: root.join("llama-funasr-sensevoice.exe"),
+            asr_vad_exe: root.join("llama-funasr-vad.exe"),
             asr_backend: default_asr_backend(),
-            asr_model: root.join("models/sensevoice-small-q8.gguf"),
+            asr_engine: default_asr_engine(),
+            asr_model: root.join("models/sensevoice-int8.onnx"),
+            asr_tokens: root.join("models/sensevoice-tokens.txt"),
             asr_vad: root.join("models/fsmn-vad.gguf"),
             provider: Provider::OpenAiCompatible,
             api_base_url: "https://api.openai.com/v1".into(),
@@ -165,6 +182,10 @@ impl Default for AppConfig {
     }
 }
 
+fn default_asr_engine() -> String {
+    "sensevoice".into()
+}
+
 pub fn config_path() -> Option<PathBuf> {
     CONFIG_PATH.get().cloned()
 }
@@ -178,16 +199,17 @@ pub fn load() -> Result<AppConfig> {
     }
     let mut config: AppConfig = serde_json::from_str(&fs::read_to_string(path)?)?;
     let defaults = AppConfig::default();
-    // 路径失效时自动修复为默认值。
-    if !config.asr_executable.is_file() {
-        config.asr_executable = defaults.asr_executable;
-    }
-    if !config.asr_model.is_file() {
-        config.asr_model = defaults.asr_model;
-    }
-    if !config.asr_vad.is_file() {
-        config.asr_vad = defaults.asr_vad;
-    }
+    // 四个 ASR 路径**无条件**重置为安装目录推算出来的值。
+    //
+    // 它们不是用户配置项，而是安装目录的派生物，所以旧配置文件里存的值一律不可信：
+    // 老版本存的是 `sensevoice-small-q8.gguf`（GGUF），新引擎要的是
+    // `sensevoice-int8.onnx`。旧文件如果恰好还在（升级安装、绿色版并存），
+    // 「文件存在就保留」这种修法会把它留下来，然后 sherpa 拿 GGUF 当 ONNX 加载，
+    // onnxruntime 直接 abort —— 表现为转写刚开跑就闪退（0xC0000409 / ucrtbase.dll）。
+    config.asr_vad_exe = defaults.asr_vad_exe;
+    config.asr_model = defaults.asr_model;
+    config.asr_tokens = defaults.asr_tokens;
+    config.asr_vad = defaults.asr_vad;
     Ok(config)
 }
 
@@ -244,7 +266,8 @@ mod tests {
         assert_eq!(parsed.summary_concurrency, config.summary_concurrency);
         assert_eq!(parsed.summary_interval_ms, config.summary_interval_ms);
         assert_eq!(parsed.asr_backend, config.asr_backend);
-        assert_eq!(parsed.asr_executable, config.asr_executable);
+        assert_eq!(parsed.asr_vad_exe, config.asr_vad_exe);
+        assert_eq!(parsed.asr_tokens, config.asr_tokens);
     }
 
     #[test]

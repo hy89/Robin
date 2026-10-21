@@ -1,7 +1,7 @@
 import { useEffect, useState } from "react";
 import { open } from "@tauri-apps/plugin-dialog";
 import { asrInfo, getConfig, saveConfig } from "../lib/api";
-import { cudaFallbackHint, describeBackend } from "../lib/asr";
+import { describeBackend } from "../lib/asr";
 import { formatDuration, formatSeconds } from "../lib/format";
 import { useSession, type JobPhase } from "../lib/session";
 import type { AppConfig, AsrInfo } from "../lib/types";
@@ -89,12 +89,6 @@ export default function RecordView({ onOpenSettings, onOpenMeeting }: Props) {
   const stages = stagesFor(session.summaryPlanned);
   const currentStage = stageIndex(phase, session.summaryPlanned);
 
-  // CUDA 包在不匹配的显卡上是**静默**退回 CPU 的，用户只会觉得慢 —— 点名说清楚。
-  const cudaFallback = cudaFallbackHint(
-    info?.available_backends,
-    info?.backend_setting,
-    session.lastRun?.backend,
-  );
 
   // 配置加载完成前也默认打开，避免界面先闪一下“关闭”。
   const captureSystem = config?.capture_system ?? true;
@@ -241,11 +235,6 @@ export default function RecordView({ onOpenSettings, onOpenMeeting }: Props) {
                       )}
                     </div>
                   </div>
-                  {cudaFallback && (
-                    <p className="mt-2 rounded-lg bg-amber-50 px-3 py-2 text-amber-700">
-                      {cudaFallback}
-                    </p>
-                  )}
                 </div>
               )}
 
