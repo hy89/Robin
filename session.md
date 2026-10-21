@@ -2,10 +2,10 @@
 
 > **给在本仓库根目录下新开的会话读的。**
 > 先读这一份，就能知道做到哪了、还剩什么、有哪些坑不能再踩。
-> 最后更新：2026-10-17（第四轮：**修导入模式不自动生成纪要**、**运行日志落盘 + 失败弹窗**、
-> 通用版 `productName` 去掉 `(Universal)` 后缀、纪要请求加固；
-> 第五轮：**手动生成纪要后侧栏不刷新**、**纪要错误归类 + 打开日志文件**、
-> **转写/纪要可中断**、**区分「未转写」与「未识别到人声」**）
+> 最后更新：**2026-10-21**（第 4a0c907 轮之后：**转写整体换成 sherpa-onnx 进程内解码**
+> + 可选 Qwen3「准确」模式、打包合并成**单一 CPU 版**（825 MB → 252 MB）、
+> 以及**在 GTX 1060 上把 CUDA 这条路实测走完并否掉**（结论见
+> [`docs/CUDA实测记录.md`](docs/CUDA实测记录.md)，代码里已无任何 GPU 后端））
 >
 > 本文件**不写本机绝对路径** —— 仓库会被拷到别的机器上开发。
 > 凡是外部依赖，一律给获取方式（仓库地址 / 下载页），不给本地位置。
@@ -18,7 +18,9 @@
 
 技术栈：**Tauri 2.12 + Vite 8 + React 19 + TS + Tailwind v4**，后端 Rust（edition 2024）。
 
-ASR 用 **FunASR / SenseVoiceSmall 的 llama.cpp + GGUF 版**，随包分发，运行期不需要 Python。
+ASR 用 **sherpa-onnx 1.13.8（进程内解码）+ SenseVoice int8 ONNX**，随包分发，运行期不需要 Python。
+切分仍用 FunASR 的 `llama-funasr-vad.exe`（只出边界，1.5 MB）。
+另有可选的 **Qwen3-ASR 0.6B**「准确」模式，模型不随包、用户点了才下载（约 987 MB）。
 
 ---
 
@@ -32,9 +34,12 @@ ASR 用 **FunASR / SenseVoiceSmall 的 llama.cpp + GGUF 版**，随包分发，�
 | **待办** | 本仓库 `docs/TODO.md` —— 还没做、但已经想清楚要做什么的事（含验收标准）。接手前先看它 |
 | **版本记录** | 本仓库 `docs/CHANGELOG.md` —— 每个版本能做什么、修了什么 |
 | **meetily**（UI / 打包 / 架构 / macOS 参考） | <https://github.com/Zackriya-Solutions/meetily> —— 需要时 clone 一份，**不用拷来拷去** |
-| **FunASR 运行时可执行文件** | <https://github.com/modelscope/FunASR/releases>，标签 `runtime-llamacpp-v0.2.6` |
-| **GGUF 模型** | <https://huggingface.co/FunAudioLLM/SenseVoiceSmall-GGUF>、<https://huggingface.co/FunAudioLLM/fsmn-vad-GGUF> |
-| **ASR 引擎与模型（本地）** | 放在本仓库的 `vendor/`（不入库，约 800 MB），见 §5.2 |
+| **sherpa-onnx 运行库（构建期链接 + 运行期分发）** | <https://github.com/k2-fsa/sherpa-onnx/releases>，标签 **v1.13.8**，取 `sherpa-onnx-v1.13.8-win-x64-shared-MD-Release-lib.tar.bz2` 里 `lib/` 下的 `.dll` 与 `.lib` |
+| **SenseVoice 模型（int8 ONNX + 词表）** | <https://huggingface.co/csukuangfj/sherpa-onnx-sense-voice-zh-en-ja-ko-yue-2024-07-17>（`model.int8.onnx` + `tokens.txt`） |
+| **VAD 可执行文件** | <https://github.com/modelscope/FunASR/releases>，标签 `runtime-llamacpp-v0.2.6`，Windows **AVX2** 包里的 `llama-funasr-vad.exe` |
+| **fsmn-vad 模型** | 同上（`download-funasr-model.sh vad`），或 <https://huggingface.co/FunAudioLLM/fsmn-vad-GGUF> |
+| **Qwen3-ASR 模型（不随包，用户点下载）** | <https://huggingface.co/csukuangfj2/sherpa-onnx-qwen3-asr-0.6B-int8-2026-03-25>（国内可直接把域名换成 `hf-mirror.com`） |
+| **ASR 引擎与模型（本地）** | 放在本仓库的 `vendor/`（不入库，约 1.1 GB），见 §5.2 |
 
 > 参考 meetily 时**直接去它的仓库看**，本仓库不含它的副本。
 > 项目**不依赖任何仓库外的目录**：代码全在 `src/` `src-tauri/` `scripts/`，大文件在 `vendor/`。
@@ -57,49 +62,53 @@ ASR 用 **FunASR / SenseVoiceSmall 的 llama.cpp + GGUF 版**，随包分发，�
 | 设置页：去掉 exe/模型路径展示 | ✅ |
 | 设置页：可自定义的会议纪要提示词 | ✅ |
 | **M5 macOS 支持** | ⛔ **未做**（见 §6） |
-| **CUDA 变体打包** | ✅ 已出安装包 `Robin (CUDA)_0.1.0_x64-setup.exe`（615 MiB，含 cuBLAS DLL + NVIDIA 许可，见 §7） |
-| **通用版（CPU + Vulkan 自动）** | ✅ 已出安装包 `Robin (Universal)_0.1.0_x64-setup.exe`（244 MiB，见 §7） |
-| **路径全 ASCII** | ✅ 安装包 `productName` 改成 `Robin`（安装目录不再含中文）；会议目录默认落在**安装目录下的 `Meetings`** |
-| **耗时 + 实际后端可追溯** | ✅ `metadata.json` 记 `transcribe_secs` / `summary_secs` / `asr_backend` / `asr_device`；详情页与导出都显示 |
+| ~~CUDA / Vulkan / 通用变体~~ | ❌ **已废弃并删除**（2026-10-21）：实测 GPU 全面更慢，代码里已无 GPU 后端，见 [`docs/CUDA实测记录.md`](docs/CUDA实测记录.md) |
+| **路径全 ASCII** | ✅ 安装包 `productName` 是 `Robin`（安装目录不含中文）；会议目录默认落在**安装目录下的 `Meetings`** |
+| **耗时 + 实际后端可追溯** | ✅ `metadata.json` 记 `transcribe_secs` / `summary_secs` / `asr_backend` / `asr_device`；详情页与导出都显示（现在 `asr_backend` 恒为 `CPU`） |
 | **生成中的明显样式** | ✅ 详情页转写/纪要改成盖住内容区的遮罩（大 spinner + 进度条），不再是 tab 后面一行小字 |
-| **后端文案消歧 + CUDA 实测** | ✅ 下拉框改成「自动（优先独显，其次核显，最后 CPU）」；实测 CUDA 版在 GTX 1060 上**不可用**（见 §7.2） |
 | **导入模式自动纪要** | ✅ 修掉（导入流程压根没调 `generateSummary`，见 §4.9） |
 | **运行日志 + 失败弹窗** | ✅ `logs/robin-YYYY-MM-DD.log`，按天轮转保留 7 天；纪要失败弹窗（见 §4.11、`docs/TODO.md` 第 1 条） |
 | **纪要请求加固** | ✅ 空正文报错、补 `max_tokens`、加超时、兼容数组形态（见 §4.10） |
-| **通用版命名** | ✅ `productName` 从 `Robin (Universal)` 改成 `Robin`；CUDA / Vulkan 仍带后缀 |
 | **手动纪要刷新侧栏** | ✅ 详情页生成纪要 / 重新转写成功后调 `refreshHistory()`（见 §4.12） |
 | **错误提示精简 + 打开日志文件** | ✅ 后端归类成一句人话；`open_log_file` 直接打开当前日志文件（见 §4.13） |
-| **转写 / 纪要可中断** | ✅ `cancel.rs`：ASR 按 PID 杀进程、纪要丢 future；`JobPhase = "cancelled"`（见 §4.14） |
+| **转写 / 纪要可中断** | ✅ `cancel.rs`：ASR 取消改成「按段检查」（进程内解码没有子进程可杀）、纪要丢 future；`JobPhase = "cancelled"`（见 §4.14） |
 | **未转写 vs 未识别** | ✅ 索引加 `transcribed`，`SCHEMA_VERSION` 3 → 4（见 §4.15） |
 | **导出 DOCX** | ✅ `export.rs`：按目标路径扩展名分流，Markdown 与 Word 内容逐节对应（见 §4.19） |
 | **输出上限可配** | ✅ 分段提取原来写死 1024 → 做成 `summary_max_tokens`（默认 8192）；单段失败不再拖垮整份（见 §4.20） |
+| **转写运行时换 sherpa-onnx** | ✅ 4a0c907：进程内解码 SenseVoice int8 + 语言固定 `zh`；打包四变体合并成一个 CPU 版（见 §7） |
+| **Qwen3「准确」模式** | ✅ 设置页两个模式（快速/准确），模型按需下载（断点续传 + hf-mirror 备用源）；6.6× 慢、标点更准 |
+| **旧 config 闪退修复** | ✅ 四个 ASR 路径改成无条件重算，见 §4.21 |
 
-**当前质量基线**（2026-10-17 在装有 Rust 1.99 + MSVC 的机器上**实测**）：
+**当前质量基线**（2026-10-21 在本机 **Rust 1.99** 上实测）：
 
-- `cargo test --lib` → **151 passed / 0 failed**（0.7s）
-- `cargo check --all-targets` → **0 warning / 0 error** ✅
+- `cargo test --lib` → **138 passed / 0 failed**（0.8s）
 - `npx tsc --noEmit` → 无错 ✅
-- `npm run build` → 通过（JS 291.5 KB / CSS 26.3 KB）✅
-- 引擎真机实测（CPU 106.1s / Vulkan 21.1s / CUDA 失败）✅
+- `npm run build` → 通过（JS 293.9 KB / CSS 26.6 KB）✅
+- 转写真机实测（180 s 音频 / 40 段）：SenseVoice CPU **9.3~10.6 s**；Qwen3 CPU 61~86 s
 - ⚠️ **GUI 手动走一遍没做**（录音 → 转写 → 生成中遮罩 → 耗时显示）：代码层过了测试与 tsc，但没人实际点过
+  —— 换机器接手时第一件事就是手动点一遍
 
-**ASR 引擎按变体随包分发**：cpu 版带 CPU 构建（约 1.5 MB）、vulkan 版带 Vulkan 构建（约 50 MB）、
-cuda 版带 CUDA 构建 + cuBLAS DLL、通用版带 CPU + Vulkan 两个构建。运行期 `auto` 自动挑可用的（见 §7.1）。
+**引擎只有一个**：sherpa-onnx + SenseVoice int8，CPU 跑。`asr.rs::Backend` 枚举只剩 `Cpu`，
+安装包里就是 `robin.exe` + `llama-funasr-vad.exe` + 两个 DLL + `models/`（共约 252 MB）。
 
 ---
 
 ## 3. 还没做的
 
 1. **M5：macOS 支持**（打包 + 系统音频方案 + 图标/品牌）—— 见 §6，这是最大的一块。
-2. **CUDA 变体**：打包链路已补齐、安装包已产出，但**架构只覆盖 RTX 30 / 40 系** ——
-   GTX 10/16 系与 RTX 20 系装上去会退回 CPU（实测，见 §7.2）。要给这些卡做 CUDA 包得自己按 `sm_61` 重建。
-3. **ASR 引擎插件化**：引擎目前是**编译期写死**的，换模型要改代码重打包。
-   候选（Qwen3-ASR / MiMo v2.5 ASR）的对比分析还没做，见 `docs/TODO.md` 第 2 条
-   —— 那条明确写了「先别动手」。
-4. **说话人分离**：没做。（导出已经支持 Markdown 与 Word，PDF 不做。）
+2. ~~CUDA 变体~~：**已实测否掉**（GTX 1060 上 CUDA 比 CPU 慢 1.9~2.4 倍），
+   结论与复现步骤全在 [`docs/CUDA实测记录.md`](docs/CUDA实测记录.md)。**不要重开这个题。**
+3. **ASR 引擎插件化**：引擎目前是**编译期写死**的（SenseVoice 走的 sherpa C API 分支写死在
+   `asr.rs::build_recognizer` 里），换模型要改代码重打包。
+   Qwen3-ASR 已经作为第二种引擎接进来了（同一个 recognizer，换模型配置），但**不是插件**。
+   剩下的候选（MiMo v2.5 ASR 等）对比没做，见 `docs/TODO.md` 第 2 条 —— 那条明确写了「先别动手」。
+4. **两段式精修**（SenseVoice 出全稿 + 只把中英混说多的段交给 Qwen3）：**没做，但性价比最高**。
+   实测 Qwen3 慢 6.6×，而 40 段里真正需要精修的通常不到 1/4，做出来大概是「准确模式的标点 +
+   快速模式的速度」。要做就做成设置里的第三个模式。
+5. **说话人分离**：没做。（导出已经支持 Markdown 与 Word，PDF 不做。）
 
-已经交付、别再当成待办的：通用版安装包、GUI 端到端验证（用户实机跑过很多轮：
-录音 / 导入 / 中断 / 导出都点过）、Markdown 与 Word 导出。
+已经交付、别再当成待办的：GUI 端到端验证（用户实机跑过很多轮：录音 / 导入 / 中断 / 导出都点过）、
+Markdown 与 Word 导出、sherpa-onnx 迁移、Qwen3 准确模式。
 
 ---
 
@@ -176,13 +185,12 @@ FunASR **只认 wav / mp3 / flac**。用户手上常是改过后缀的 MP4 容�
 **改这个功能时要同步的地方**：`summary.rs`（提示词常量 + 拼接）、`config.rs`（字段 + serde default）、
 `lib.rs`（命令注册）、`types.ts` / `api.ts` / `SettingsView.tsx`。
 
-### 4.8 `tauri --config` 合并的两个坑（打包变体必看）
+### 4.8 `tauri --config` 合并的坑（**已废止，无变体了**）
 
-- **数组是整体替换，不是追加**（RFC 7396）。所以 `tauri.universal.conf.json` 里 `externalBin`
-  必须把两个引擎**都列全**，只写一个会静默丢掉另一个。
-- **「匹配不到任何文件的 glob」是硬报错**（`GlobPathNotFound`）。所以给 cuda 变体用的
-  `resources/cuda/*` 映射**只能放在 `tauri.cuda.conf.json`**，放基座会让 cpu/vulkan 构建直接失败。
-  同理新增的 `resources/meta/*` 映射依赖 staging 先写出 `meta/asr-engines.json`。
+现在是单一包，不再有 `tauri.{cuda,vulkan,universal}.conf.json`。当年那两条教训留着备查：
+`--config` 走 RFC 7396，**数组是整体替换不是追加**（`externalBin` 少写一个会静默丢引擎）；
+**匹配不到任何文件的 glob 是硬报错**（`GlobPathNotFound`）。
+真要再做多配置，先从这两条想起。
 
 ### 4.9 转写之后的收尾必须只有一份实现
 
@@ -243,11 +251,13 @@ FunASR **只认 wav / mp3 / flac**。用户手上常是改过后缀的 MP4 容�
 > - `POST https://api.openai.com/v1/chat/completions`（假 Key）→ `401` + `text/plain`
 >   但体是 `{"error":{…}}` → **认证问题**（所以不能靠 content-type 判断，要看响应体）
 
-### 4.14 取消：ASR 必须杀进程，纪要丢 future 就行
+### 4.14 取消：现在只剩「按段检查」
 
-- `Command::output()` 会一直等到子进程退出，**丢掉 async future 是停不掉一个正在推理的 exe 的**。
-  所以 ASR 改成 `spawn()` + `wait_with_output()`，登记 PID，取消时 `taskkill /F /PID`
-  （带 `CREATE_NO_WINDOW`，否则 GUI 进程会闪一个黑框）。
+- 子进程只剩 VAD 那一步（`llama-funasr-vad.exe`），仍然是 `spawn()` + `wait_with_output()`、
+  登记 PID、取消时 `taskkill /F /PID`（带 `CREATE_NO_WINDOW`，否则 GUI 会闪黑框）。
+- **识别阶段是进程内解码，没有子进程可杀**：取消粒度变成「一段」，每段开始前
+  `cancel::is_cancelled()` 检查一次，命中就 `bail!(CANCELLED_MESSAGE)`。
+  实际手感比杀进程更快（30 秒的段也就等半秒）。
 - 纪要纯 async，`tokio::select!` 丢掉 future 即可，在途 HTTP 与 map-reduce 并发任务一起取消。
 - **取消 ≠ 失败**：`JobPhase` 有独立的 `"cancelled"`，界面用琥珀色说「已中断」。
   取消时**不写** `transcript.md` / `summary.md`，已有内容不会被覆盖。
@@ -292,6 +302,31 @@ FunASR **只认 wav / mp3 / flac**。用户手上常是改过后缀的 MP4 容�
 `write_summary` 落盘前 `trim()`，`history::get` 读的时候也 `trim()`
 （这样磁盘上的老文件不用重写也能正常显示）。
 
+### 4.21 GGUF 文件被当成 ONNX 加载 → **整进程 abort，不是报错**
+
+真出过：旧 `config.json` 的 `asr_model` 指向 `sensevoice-small-q8.gguf`，而
+`load()` 当年的逻辑是「文件不存在才修正」—— 那个 gguf 恰好还在，于是 sherpa 把 GGUF
+喂给 onnxruntime，`onnxruntime` 直接 abort（`0xC0000409` / `ucrtbase.dll`），
+转写刚开跑整个进程就消失，日志里什么都没有。
+
+现在的解法（**别改回去**）：
+
+- 四个 ASR 路径**无条件**按安装目录重算（它们是安装目录的派生物，不是用户配置）；
+- `check_paths` 加扩展名护栏：不是 `.onnx` 直接报人话；
+- 加了 panic 钩子写日志 —— release 是 `panic = "abort"`，否则崩了什么痕迹都没有。
+
+### 4.22 改了前端必须重跑 `npm run build`，否则 exe 里是旧 `dist/`
+
+`cargo build --release --features custom-protocol` 只是把 `dist/` **嵌进去**，不会帮你重编前端。
+手敲 cargo 省下的两分钟，会以「界面改动完全不生效」的形式还回来（今天真踩了）。
+日常用 `npm run build:exe`，它把 `npm run build` 串在前面。
+
+### 4.23 ASR 线程数：别想着靠加线程提速
+
+`sherpa-onnx` 的 `num_threads` 现在是 `核数-2`（上限 16）。实测在 i5-8400（6 核 6 线程）上
+6 线程比 4 线程**慢三成**（97~119 s vs 76~86 s）—— 单 token 自回归是内存带宽受限，
+线程多了只是抢带宽、扰缓存。数据在 `docs/CUDA实测记录.md` §5。
+
 ---
 
 ## 5. 常用命令
@@ -335,52 +370,50 @@ FunASR **只认 wav / mp3 / flac**。用户手上常是改过后缀的 MP4 容�
 ### 5.1 构建
 
 ```bash
-# 重编 exe（日常用这个）
+# 重编 exe（日常用这个；产物 target/release/robin.exe）
 npm run build:exe
 
-# 四变体的安装包（会跑 staging + 打安装包，慢）
-npm run build:cpu        # stage:cpu       → tauri build
-npm run build:vulkan     # stage:vulkan    → tauri build --config src-tauri/tauri.vulkan.conf.json
-npm run build:cuda       # stage:cuda      → tauri build --config src-tauri/tauri.cuda.conf.json
-npm run build:universal  # stage:universal → tauri build --config src-tauri/tauri.universal.conf.json
+# 打安装包（只有一种形态，NSIS）
+npm run build:app        # = stage:asr + tauri build
 
 # 后端测试
 cd src-tauri && cargo test --lib
 ```
 
-### 5.2 ⚠️ staging：ASR 可执行文件与模型从哪来
+⚠️ **改了前端（`src/`）却没重跑 `npm run build`，`cargo build` 出来的 exe 里还是旧 dist。**
+`build:exe` 会把 `npm run build` 串进去，所以日常用它没问题；但如果你为了省时间手敲
+`cargo build --release --features custom-protocol`，**必须先 `npm run build`**。
+判断内嵌的是哪一版：`grep -qa "index-<vite 产出的 hash>" target/release/robin.exe`。
 
-`npm run stage:cpu|vulkan|cuda|universal`（= `scripts/stage-asr.mjs`）会去 **`vendor/`**（项目内、不入库）下读：
+### 5.2 ⚠️ staging：ASR 运行库、模型与 VAD 工具从哪来
+
+`npm run stage:asr`（= `scripts/stage-asr.mjs`）会去 **`vendor/`**（项目内、不入库，约 1.1 GB）下读：
 
 ```
-vendor/runtime/funasr/llama-funasr-sensevoice*.exe   # 按变体的 engines 列表选文件名
-vendor/models/funasr/sensevoice-small-q8.gguf
+vendor/runtime/funasr/llama-funasr-vad.exe          # 只出切分边界
+vendor/runtime/sherpa/lib/{sherpa-onnx-c-api,onnxruntime}.{dll,lib}
+vendor/models/sensevoice/{model.int8.onnx,tokens.txt}
 vendor/models/funasr/fsmn-vad.gguf
 ```
 
-`vendor/` 已在 `.gitignore` 里（约 800 MB）。**换机器后这个目录是空的**，所以要么：
+`vendor/` 在 `.gitignore` 里。**换机器后这个目录是空的**，所以要么按上面的结构把文件放进去
+（推荐，代码不用改），要么用 `ROBIN_SRC=<路径> npm run stage:asr` 指向同类目录。
 
-- 按上面的结构把文件放进 `vendor/`（推荐，代码不用改），或
-- 用 `ROBIN_SRC=<路径>  npm run stage:cpu` 指向任意一个符合上述结构的目录，或
-- 手动把文件放进 `src-tauri/binaries/` 和 `src-tauri/resources/models/`
+**文件从哪下**：
 
-**文件本身从哪下**：
+| 文件 | 来源 |
+|---|---|
+| `llama-funasr-vad.exe` | <https://github.com/modelscope/FunASR/releases> 标签 `runtime-llamacpp-v0.2.6`，Windows **AVX2** 包（`funasr-llamacpp-windows-x64-avx2.zip`）。⚠️ 包里同目录还有个 `llama-funasr-sensevoice.exe`，**别拿错** —— 现在只用 vad 那个 |
+| `model.int8.onnx` + `tokens.txt` | <https://huggingface.co/csukuangfj/sherpa-onnx-sense-voice-zh-en-ja-ko-yue-2024-07-17>（国内把域名换成 `hf-mirror.com`，快得多） |
+| `fsmn-vad.gguf` | 同 FunASR 包的 `download-funasr-model.sh vad`，或 <https://huggingface.co/FunAudioLLM/fsmn-vad-GGUF> |
+| sherpa 运行库 | <https://github.com/k2-fsa/sherpa-onnx/releases> 标签 **v1.13.8**，`sherpa-onnx-v1.13.8-win-x64-shared-MD-Release-lib.tar.bz2` 里 `lib/` 下的 `.dll`/`.lib` |
 
-- 可执行文件 → <https://github.com/modelscope/FunASR/releases>（标签 `runtime-llamacpp-v0.2.6`）
-- 模型 → <https://huggingface.co/FunAudioLLM/SenseVoiceSmall-GGUF>、<https://huggingface.co/FunAudioLLM/fsmn-vad-GGUF>
+> **版本必须对齐**：`Cargo.toml` 里的 `sherpa-onnx = "1.13"`（Cargo.lock 实锁 1.13.8）
+> 与 `vendor/runtime/sherpa/lib` 里的预编译库必须是**同一版**。升级时三处一起改：
+> crate 版本、库文件、`stage-asr.mjs` 的 `DLLS` 名单。
 
-变体的引擎与文件名（`scripts/stage-asr.mjs` 里的 `engines`）：
-
-| 变体 | engines（slug → target） | 候选文件名 |
-|---|---|---|
-| cpu | cpu → `llama-funasr-sensevoice` | `llama-funasr-sensevoice.exe` |
-| vulkan | vulkan → `llama-funasr-sensevoice` | `llama-funasr-sensevoice-gpu.exe` / `-vulkan.exe` |
-| cuda | cuda → `llama-funasr-sensevoice` | `llama-funasr-sensevoice-cuda.exe` / `-gpu-cuda.exe` |
-| universal | cpu → `llama-funasr-sensevoice`，vulkan → `llama-funasr-sensevoice-vulkan` | 上面 cpu 与 vulkan 两组都要有 |
-
-`engines` 里任一引擎找不到源文件就**整体报错退出**（不产出名不副实的包）。脚本同时写出
-`resources/meta/asr-engines.json`（`{"engines":["cpu","vulkan"]}`），设置页的「本包内置」读它
-—— 主引擎的文件名不带后端后缀，运行时光看文件认不出它是 CPU 还是 CUDA 构建。
+产物：`src-tauri/binaries/llama-funasr-vad-<triple>.exe`、`src-tauri/resources/models/`、
+`src-tauri/resources/runtime/`，合计约 252 MB。
 
 ### 5.3 无头探针（别开 GUI 点，用这些）
 
@@ -389,12 +422,15 @@ cd src-tauri
 cargo run --example record_probe  -- [--system] [--expect-tone]   # 真开设备录一段，校验 WAV 规格/时长/混音
 cargo run --example history_probe -- <存储目录> [db路径] [关键词]  # 扫描→建索引→搜索
 cargo run --example decode_probe  -- <音频文件> [out.wav]          # 打印识别到的容器 + 解码结果/错误
-cargo run --example asr_probe     -- <资源目录> <音频文件> [后端]   # 打印实际选中的后端 + 设备名 + 耗时
+cargo run --example asr_probe     -- <资源目录> <音频文件> [引擎]   # 打印耗时与首段；引擎默认 sensevoice，可传 qwen3
 ```
 
 `history_probe` 传 db 路径时可以指向一个**副本**，用来安全地验证 schema 迁移。
-`asr_probe` 的资源目录指 `target/release`（或 `target/debug`）即可 —— 那里已经有 staging 拷进去的
-`models/` 与引擎 exe；通用包跑 `auto` 期望输出 `实际使用：Vulkan`。
+`asr_probe` 的资源目录要指向一个**扁平目录**：`llama-funasr-vad.exe` + `models/{sensevoice-int8.onnx,
+sensevoice-tokens.txt, fsmn-vad.gguf}` + 两个 DLL（`models/qwen3/` 存在时还能测「准确」模式）。
+取 `src-tauri/target/release` 不行 —— 那里模型在 `resources/` 下、exe 在 `binaries/` 下，没摆平。
+最省事的做法是直接把 `release/Robin/` 那个绿色版目录指过来。
+期望输出：`实际使用：CPU`。
 
 ---
 
@@ -404,19 +440,24 @@ cargo run --example asr_probe     -- <资源目录> <音频文件> [后端]   # 
 
 **不是"只替换模型、打包即可"。** 模型和 ASR 二进制是小事，**系统声音采集要重写**，这才是主要工作量。
 
-### 6.1 ASR 引擎：有 macOS 版，但只有 Apple Silicon
+### 6.1 ASR 引擎：sherpa-onnx 有 macOS 版（arm64 + x64 都有）
 
-`modelscope/FunASR` 的 `runtime-llamacpp-v0.2.6` 发布了：
+sherpa-onnx 的发布页同时提供 `macos-arm64` 与 `macos-x64` 的 shared 库，
+所以 macOS 移植**不用换引擎**，把 `vendor/runtime/sherpa/lib/` 换成对应平台的
+`.dylib` 即可（`Cargo.toml` 的 `sherpa-onnx` crate 本身跨平台）。
 
-- `funasr-llamacpp-macos-arm64.tar.gz`（约 7 MB）✅
-- **没有 Intel Mac（x86_64）版本** —— 只有 linux-x64 / linux-arm64 / macos-arm64 / windows-x64
+唯一的外部 exe 是 `llama-funasr-vad.exe`（只出切分边界，FunASR 的 `runtime-llamacpp-v0.2.6`
+有 `funasr-llamacpp-macos-arm64.tar.gz`，**没有 Intel Mac 版**）。
+在 Intel Mac 上要么拿 arm64 版转译跑，要么改用 sherpa 自带的 silero VAD
+（代价：默认阈值会漏掉约 17% 真实语音，同切分下汉字少 7%，见 §5.2 与
+`docs/ASR引擎与运行时选型.md`）。
 
 ### 6.2 要改什么（按工作量排序）
 
 | # | 改动 | 说明 |
 |---|---|---|
 | 1 | **系统声音采集重写** | 现在靠 WASAPI loopback（cpal 里"输出设备 + `build_input_stream`"）。macOS 上 cpal **没有** loopback，必须改用 CoreAudio process tap。**参考 meetily，见 §6.4** |
-| 2 | `src/config.rs` 里 `.exe` 硬编码 | `root.join("llama-funasr-sensevoice.exe")` → 要按平台拼后缀（macOS 无后缀） |
+| 2 | `src/config.rs` 里 `.exe` 硬编码 | `root.join("llama-funasr-vad.exe")` → 要按平台拼后缀（macOS 无后缀） |
 | 3 | 麦克风 / 音频采集权限 | Info.plist 必须声明 usage description，否则一录音直接崩 |
 | 4 | `src-tauri/tauri.conf.json` | `targets: ["nsis"]` → macOS 要 `["app", "dmg"]`；`icon.icns` 已经有了 |
 | 5 | 签名 / 公证 | 要分发给他人需 Apple Developer 账号 codesign + notarize，否则 Gatekeeper 拦 |
@@ -463,176 +504,38 @@ cargo run --example asr_probe     -- <资源目录> <音频文件> [后端]   # 
 
 ---
 
-## 7. 打包变体：CUDA 与通用版
+## 7. 打包：只有一种形态
 
-### 现状
-
-`vendor/runtime/funasr/` 里三个引擎构建都在（CPU / Vulkan / CUDA + cuBLAS DLL）；
-打进哪个由 `npm run stage:<变体>` 决定，四个变体的链路都已跑通并出过安装包。
-
-### 下载
-
-<https://github.com/modelscope/FunASR/releases>，标签 `runtime-llamacpp-v0.2.6`：
-
-| 资产 | 大小 | 适用 |
-|---|---|---|
-| `funasr-llamacpp-windows-x64-cuda.zip` | 393 MB | CUDA arch **86**（`sm_86`）—— 只覆盖 **RTX 30 系 / 40 系**（8.6 / 8.9）。⚠️ 旧文档写的「GTX 10 系 ~ RTX 40 系绝大多数 N 卡」是**错的**，见 §7.2 |
-| `funasr-llamacpp-windows-x64-cuda-blackwell.zip` | 394 MB | arch **120**（`sm_120`）—— **仅 RTX 50 系** |
-
-#### 「FunASR 不支持 GTX 1060」的官方出处
-
-发布页原话（<https://github.com/modelscope/FunASR/releases/tag/runtime-llamacpp-v0.2.6>）：
-
-> `windows-x64-cuda` targets CUDA architecture **86**.
-> `windows-x64-cuda-blackwell` targets CUDA architecture **120** (`sm_120`) for RTX 50 / Blackwell GPUs.
-> … **Build from source for other GPU architectures.**
-
-也就是说官方**只发布 arch 86 / arch 120 两个 CUDA 构建**，其他架构要自己编 —— 1060 不在其中。
-配上 NVIDIA 的两条事实即可判定：
-
-| 依据 | 出处 |
+| | |
 |---|---|
-| GTX 1060 = **计算能力 6.1**（Pascal）；RTX 3060 = 8.6、RTX 4090 = 8.9 | <https://en.wikipedia.org/wiki/CUDA>（CC 表）、<https://developer.nvidia.com/cuda-gpus> |
-| cubin **只在同一主版本内**向前兼容：*"binary compatibility is guaranteed from one minor revision to the next one, but not from one minor revision to the previous one or **across major revisions**"* | <https://docs.nvidia.com/cuda/archive/12.2.0/cuda-c-programming-guide/index.html>（Binary Compatibility 一节） |
+| 命令 | `npm run build:app`（= `stage:asr` + `tauri build`） |
+| 产物 | `src-tauri/target/release/bundle/nsis/Robin_<版本>_x64-setup.exe` |
+| 大小 | 约 252 MB |
+| 内容 | `robin.exe` + `llama-funasr-vad.exe` + `sherpa-onnx-c-api.dll` + `onnxruntime.dll` + `models/` |
+| 引擎 | sherpa-onnx + SenseVoice int8，**CPU**，无任何 GPU 后端 |
 
-6.1 与 8.6 跨了主版本 → `sm_86` 的 cubin 装不上 1060，且该构建**不含 PTX**（无 JIT 兜底）。
+历史包袱（cpu / vulkan / cuda / universal 四个变体、`tauri.*.conf.json`、
+`stage:cuda` 之类脚本）**已全部删除**。为什么不做 GPU 包，见
+[`docs/CUDA实测记录.md`](docs/CUDA实测记录.md)：GTX 1060 上 CUDA 比 CPU 慢 1.9~2.4 倍，
+不是架构不支持，是这类负载（int8 + batch=1 + 30 秒小段）本身不适合小显存 Pascal 卡。
 
-### 7.2 ⚠️ CUDA 版的架构限制（2026-10-15 实测，GTX 1060）
+**可选 Qwen3「准确」模式的模型不进安装包**：987 MB，用户第一次选「准确」时才下到
+`<安装目录>/models/qwen3/`。卸载时 NSIS 只做非递归 `RMDir`，`models/` 里有子目录所以会保留，
+重装不用重下。
 
-**结论：官方 CUDA 构建在 GTX 1060 上跑不起来，Vulkan 才是这块卡的正确答案。**
-
-```
-$ llama-funasr-sensevoice-cuda.exe ... --backend cuda
-ggml_cuda_init: failed to initialize CUDA: (null)
-CUDA backend requested, but no GPU backend is available; build with -DGGML_CUDA=ON
-```
-
-原因（已核实）：
-
-```bash
-grep -a -o "sm_[0-9]\{2,3\}" llama-funasr-sensevoice-cuda.exe | sort -u
-# → sm_86          （只有这一种，且没有 PTX，不存在 JIT 兼容）
-```
-
-GTX 1060 是 **Pascal = 计算能力 6.1**。CUDA 的机器码只在**同一主版本内向前兼容**
-（`sm_86` 的 cubin 能跑 8.6 / 8.7 / 8.9），跨主版本不行，所以 6.1 装不上。
-
-| 显卡 | 计算能力 | CUDA 版 |
-|---|---|---|
-| RTX 30 系 / RTX 40 系 | 8.6 / 8.9 | ✅ |
-| **GTX 10 系（含 GTX 1060）** | **6.1** | ❌ 退回 CPU |
-| GTX 16 系 / RTX 20 系 | 7.5 | ❌ 退回 CPU |
-| RTX 50 系 | 12.0 | ❌ 要用 blackwell 构建 |
-
-**同一台机器、同一段 3 分钟音频的实测**（`testdata/27695973327-1-30216.mp3` 前 3 分钟转成 16k wav）：
-
-| 后端 | 耗时 | 备注 |
-|---|---|---|
-| CPU（`llama-funasr-sensevoice.exe`） | **106.1 秒** | 约 1.7× 实时 |
-| **Vulkan（`-gpu.exe`，走 GTX 1060）** | **21.1 秒** | 约 8.5× 实时，**快 5 倍** |
-
-Vulkan 的 stderr 会打印它到底选了哪块卡，这正是 `asr_device` 的数据来源：
-
-```
-ggml_vulkan: 0 = NVIDIA GeForce GTX 1060 (NVIDIA) | uma: 0 | ...
-ggml_vulkan: 1 = Intel(R) UHD Graphics 630 (Intel Corporation) | uma: 1 | ...
-initializing vulkan backend on Vulkan0 (NVIDIA GeForce GTX 1060)
-```
-
-> 下面这组数据测自一台**装有 GTX 1060 的机器**。**当前这台开发机只有 Intel 核显**
-> （Vulkan 只枚举出 `Intel(R) Graphics`，也没有 `nvidia-smi`），复现不了这组数字。
-> 想要 GTX 10/16 系、RTX 20 系的 CUDA 包，得自己
-> `cmake -DGGML_CUDA=ON -DCMAKE_CUDA_ARCHITECTURES=61` 重新构建；
-> 本机没有 MSVC（`cl.exe`），**编不了 CUDA**，所以这条路暂时走不通。
-
-### 7.3 对外只发两个包
-
-| 包 | 命令 | 给谁 |
-|---|---|---|
-| **通用版** | `npm run build:universal` | 默认推荐。内置 CPU + Vulkan，覆盖核显与绝大多数独显（含 GTX 1060） |
-| **CUDA 版** | `npm run build:cuda` | 明确知道对方是 RTX 30 / 40 系 |
-
-`cpu` / `vulkan` 单变体包保留用于排查，不再对外发。
 
 ### 7.4 安装路径必须全 ASCII
 
-`productName` 是 **ASCII** 的：`Robin` / `Robin (Vulkan)` / `Robin (CUDA)` / `Robin (Universal)`。
+`productName` 是 **ASCII** 的：`Robin`（只有一个包，不再有 `Robin (Vulkan)` 之类后缀）。
 
 NSIS 的默认安装目录是 `<base>\${productName}`（模板里 `StrCpy $INSTDIR "$LOCALAPPDATA\${PRODUCTNAME}"`），
-所以中文 productName 会装到 `...\知更鸟\`。**中文路径传给 FunASR 子进程会按 ANSI 解码成乱码，
-模型直接加载不上** —— 这是本次改名的唯一原因。
+所以中文 productName 会装到 `...\知更鸟\`。**中文路径传给 VAD 子进程会按 ANSI 解码成乱码，
+模型直接加载不上** —— 这是改名的唯一原因。
 
 Tauri 的 NSIS 配置里**没有** `installDir` 字段（可选项只有 `template` / `installerHooks` / `installMode` …），
 想「保留中文 productName 只把目录改 ASCII」就必须自带一份 `installer.nsi` 模板，
 维护成本不值 —— 所以直接让 `productName` 用英文名。**窗口标题仍是「知更鸟」**
 （`app.windows[].title`，与 `productName` 无关）。
-
-### ✅ DLL 缺口已修，安装包已产出（2026-10-15）
-
-CUDA 包除了 exe 还带 **`cublas64_13.dll` 和 `cublasLt64_13.dll`，必须和 exe 放同一目录**，否则目标机上启动即失败。
-
-现在的做法：
-
-- `scripts/stage-asr.mjs` 对 cuda 变体会把 `vendor/runtime/funasr/` 下所有 `cublas*.dll` 拷到 `src-tauri/resources/cuda/`，
-  并带上 `NVIDIA-CUDA-LICENSE.txt`（许可缺失只警告、不拦构建）；**一个 DLL 都没找到就报错退出**（避免悄悄产出缺 DLL 的包）。
-  切到 cpu/vulkan 时清掉该目录。
-- `src-tauri/tauri.cuda.conf.json` 用 `bundle.resources` 把 `resources/cuda/*` 映射到资源根目录 ——
-  Windows 上资源根目录就是 exe 所在目录，DLL 与许可因此和 sidecar exe 同目录。
-  （`--config` 走 RFC 7396 递归合并，不会覆盖基座里的 `externalBin` / 模型映射。）
-
-**已落地的实物**：`funasr-llamacpp-windows-x64-cuda.zip`（sha256 校验通过）解压出的 exe 改名成
-`llama-funasr-sensevoice-cuda.exe`，和两个 DLL + 许可一起放进 `vendor/runtime/funasr/`；
-`npm run build:cuda` 产出 `Robin (CUDA)_0.1.0_x64-setup.exe`（615 MiB）。
-`target/release/` 里 DLL 与许可确实落在 `robin.exe` 同一层。
-
-⚠️ **CUDA 推理没在真机上验证过**：官方 CUDA 构建只含 `sm_86`，在 GTX 1060（Pascal，sm_61）上实测报
-`no GPU backend is available` —— 这是**架构不匹配**；当前这台开发机则只有 Intel 核显，连 N 卡都没有（见 §7.2）。
-
-### 通用版：CPU + Vulkan 自动（2026-10-15）
-
-给「不知道对方什么显卡」的场景：一个包内置 **CPU + Vulkan 两个引擎**，运行期自动挑。
-
-- 身份独立：`productName = 知更鸟 (通用版)`、`identifier = com.robin.desktop.universal`
-  （→ 独立配置目录，装它要重填 API Key；把存储目录指回原来的 `Meetings` 即可重新索引历史）。
-- 命名约定：**主引擎在所有变体里都叫 `llama-funasr-sensevoice.exe`**（这样 `config.asr_executable`
-  的默认值与路径自愈都不用改）；附加引擎叫 `llama-funasr-sensevoice-<slug>.exe`。
-  通用版 = 主引擎（CPU）+ `llama-funasr-sensevoice-vulkan.exe`。
-- `auto` 的候选顺序（`asr.rs::engine_candidates`，纯函数、可单测）：
-  `-vulkan.exe` → `-cuda.exe` → 主引擎（依次试 vulkan/cuda/cpu 参数）。
-  命中的 `(Backend, PathBuf)` 缓存在进程内，只探测一次。
-- 设置页多一行「本包内置：CPU、Vulkan」（多于一个引擎时才显示），数据来自
-  `resources/meta/asr-engines.json`。
-
-**实测各构建支持的后端**（本机 Intel 核显，Vulkan 驱动可用）：
-
-| 构建 | `--backend cpu` | `--backend vulkan` | `--backend cuda` |
-|---|---|---|---|
-| CPU 版 | ✅ | ❌ | ❌ |
-| Vulkan 版 | ✅ | ✅（Intel(R) Graphics） | ❌ |
-| CUDA 版 | ✅ | ❌ | ✅（需 N 卡） |
-
-两点结论：**CPU 后端每个构建都自带**（ggml 内置），所以 cuda 版在没 N 卡的机器上会退回 CPU 而不是失败；
-Vulkan / CUDA 是可选后端，只有对应构建里才有。后端不匹配时运行时在**加载模型之前**就报错退出，
-所以 `auto` 挨个试的代价很小。
-
-**产物与验证**：
-
-- `npm run build:universal` → `Robin (Universal)_0.1.0_x64-setup.exe`（**244 MiB**）。
-  `target/release/` 里两个引擎 exe 与 `meta/asr-engines.json` 都在 `robin.exe` 同一层。
-- `cargo run --example asr_probe -- target/release 某个.wav auto` → **实际使用：Vulkan**（走 `-vulkan` 兄弟文件）。
-- 把 cuda exe 单独放进一个资源目录（无 N 卡）跑同一条命令 → **实际使用：CPU**（两次 GPU 失败被跳过）。
-
-### 想先单独验证 exe（零改动）
-
-把 zip 解压到 CUDA 机器，模型拷过去，直接跑：
-
-```
-llama-funasr-sensevoice.exe -m sensevoice-small-q8.gguf --vad fsmn-vad.gguf -a 某个.wav --backend cuda
-```
-
-先确认 `--backend cuda` 真能用、速度提升多少，再决定值不值得为它做打包。
-
----
 
 ## 8. 架构速览
 
@@ -641,7 +544,8 @@ llama-funasr-sensevoice.exe -m sensevoice-small-q8.gguf --vad fsmn-vad.gguf -a �
 | 文件 | 职责 |
 |---|---|
 | `lib.rs` | Tauri 命令 + 事件接线（所有 `#[tauri::command]`） |
-| `asr.rs` | 调 FunASR exe 转写；**多引擎候选解析**（auto/cpu/vulkan/cuda）；解析输出；**从 stderr 认实际用的显卡**（`parse_device`）；返回 `RunInfo`（后端 / 设备 / 耗时） |
+| `asr.rs` | **VAD 切分（`llama-funasr-vad.exe` 子进程）+ sherpa-onnx 进程内解码**；两种引擎（SenseVoice / Qwen3）共用一套 recognizer 配置；返回 `RunInfo`（后端 / 设备 / 耗时）。`Backend` 只有 `Cpu` |
+| `model_download.rs` | Qwen3 模型下载：按文件 `Range` 续传、HF → hf-mirror 双源、只校验大小；模型装在 `<安装目录>/models/qwen3/` |
 | `audio.rs` | **容器魔数识别 + MP4/M4A 解码成 WAV**（含 HE-AAC 降级） |
 | `recorder.rs` | 麦克风 + 系统声音采集，增量落 WAV |
 | `mix.rs` | 离线混音（低通 + 重采样 + 软限幅） |
@@ -657,7 +561,7 @@ llama-funasr-sensevoice.exe -m sensevoice-small-q8.gguf --vad fsmn-vad.gguf -a �
 | `App.tsx` | 三种视图：`record` / `settings` / `meeting` |
 | `lib/session.tsx` | **长任务提升到 App 级**（切页不中断转写/纪要） |
 | `lib/api.ts` / `lib/types.ts` | 命令封装 / 类型 |
-| `lib/asr.ts` | **后端文案的唯一出处**：下拉选项、`CUDA_CAVEAT`（架构限制）、`cudaFallbackHint()`（本包含 CUDA 却跑了 CPU 时点名解释）、`describeBackend()`、`totalSecs()` |
+| `lib/asr.ts` | 转写结果的展示文案（`describeBackend()` / `totalSecs()`）。后端选择器已删，只有「快速 / 准确」两个识别模式 |
 | `lib/format.ts` | 时长 / 秒数格式化（含 `formatSeconds()`，与后端 `format_secs` 对齐） |
 | `components/Sidebar.tsx` | 会议列表 + 搜索 + 任务状态条 |
 | `components/RecordView.tsx` | 录音 UI（电平条 / 计时 / 暂停继续 / 停止） |

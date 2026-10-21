@@ -25,6 +25,18 @@
 
 - 删掉 AVX2 引擎与四个打包变体（`tauri.{cpu,vulkan,cuda,universal}.conf.json` 只留基座配置）。
 - 删掉设置页的「推理后端」选择器与 CUDA 架构提示 —— 只有一个后端了。
+- `Backend` 枚举删掉 `Cuda` 变体（只剩 `Cpu`）；配置里的 `asr_backend` 字段与
+  `AsrInfo.backend_setting` / `available_backends` 一并删除（它们恒为 `auto`，早就没意义）。
+  录音页原来显示「后端设置：auto」，现在显示「识别模式：快速 / 准确」。
+- 老 `config.json` 里残留的 `asr_backend` 键会被 serde 忽略，不需要迁移。
+
+### 已否决的方向（有实测数据，别再试）
+
+- **GPU 加速**：GTX 1060 6 GB + sherpa-onnx 官方 CUDA 包，同一段 180 秒音频
+  SenseVoice 9.3 s → **17.6 s**、Qwen3 61~86 s → **147.9 s**，两个都更慢。
+  结论、环境搭法与「Error 127 其实是 cudart 太旧」的排查过程见
+  [`CUDA实测记录.md`](CUDA实测记录.md)。
+- **加线程**：6 线程（跑满 6 核）比 4 线程慢三成，单 token 自回归是内存带宽受限。
 
 ---
 

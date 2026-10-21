@@ -1720,3 +1720,50 @@ let level = 1 + line.chars().take_while(|c| *c == '#').count(); // 错：## → 
 
 **顺带纠正**：之前「Vulkan 21.1s / CPU 106.1s」里的 CPU 是通用构建，
 不能代表 AVX2；「Nano 比 SenseVoice 慢 4 倍」也主要是构建差异，不是模型差异。
+
+---
+
+## 显卡这条路走完并关闭（2026-10-21）
+
+**背景**：`Backend` 枚举里一直挂着 `Cuda`，注释写着「将来接大模型时不用改类型」；
+`docs/TODO.md` 第 15 条也还挂着「按 sm_61 自己重建 CUDA 引擎」。既然手上有台 GTX 1060 6 GB，
+就把这条路一次走完，不留「说不定能快」的悬念。
+
+**怎么做的**（细节在 [`CUDA实测记录.md`](CUDA实测记录.md)）：
+
+- 下官方 `win-x64-cuda` 预编译包（568 MB，10 段 Range 并行下载从 224 KB/s 提到 ~7 MB/s）；
+- 补 cuDNN 9.8（系统已有）与 **CUDA 12.8 的 cudart** —— 这是最坑的一步：
+  ORT 只报 `Error 127 / no dependency issue could be determined`，
+  实际是 CUDA 12.4 的 `cudart64_12.dll` 缺 `cudaLibraryLoadData` 等四个导出。
+  用 `pefile` 比对 import/export 才查出来，换成 `nvidia-cuda-runtime-cu12==12.8.90` 的 DLL 就好了；
+- 先用 CLI 验证 provider 真的生效（`sherpa-onnx-offline.exe --provider=cuda`），
+  再改 Rust 侧 provider 跑同一段音频。
+
+**结果**：两个引擎都更慢。
+
+| 引擎 | CPU | CUDA（1060） |
+|---|---|---|
+| SenseVoice int8 | 9.3 s | 17.6 s |
+| Qwen3-ASR 0.6B int8 | 61~86 s | 147.9 s |
+
+**为什么**（不是「显卡太弱」这么笼统）：
+
+1. batch=1 的自回归解码，每步是 1×hidden 的矩阵-向量乘，GPU 的并行度用不上；
+2. int8 权重在 CUDA EP 上没有原生加速（Pascal 无 tensor core），实际反量化成 fp32 再算，
+   显存流量翻几倍，1060 的 192 GB/s 全花在搬权重；
+3. VAD 把音频切成 30 秒一段，每段一次 stream/拷贝/kernel 启动 —— 固定开销从 CPU 的
+   1.2 s/段 涨到 3.7 s/段。**段越碎越吃亏，而会议录音天生是碎的。**
+
+顺带也否掉「加线程」：6 线程比 4 线程慢三成（内存带宽受限）。
+
+**决定**：
+
+- 不做 CUDA / Vulkan / DirectML，安装包只发单一 CPU 版；
+- `Backend` 枚举删到只剩 `Cpu`，并在 doc 注释里写上实测数字与「别再往里加变体」；
+- 配置里的 `asr_backend`、`AsrInfo.backend_setting` / `available_backends` 一并删掉
+  —— 它们恒为 `auto`，是四变体时代的残留；
+- 真正的提速方向改成 **两段式精修**（SenseVoice 全稿 + 只用 Qwen3 改中英混说的段），
+  见 `docs/TODO.md` 第 18 条。
+
+**留下的教训**：`docs/CUDA实测记录.md` 里有完整的复现步骤和踩坑，
+包括「CLI 不分段所以数字比 App 好看，不能直接对比」这种容易自我欺骗的地方。

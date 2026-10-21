@@ -4,6 +4,11 @@
 > **引擎**是模型本身（SenseVoice / Paraformer / Nano / Qwen3 / FireRed），
 > **运行时**是跑模型的那套东西（llama.cpp FunASR runtime / CrispASR / sherpa-onnx）。
 > 结论是：**引擎维持 SenseVoice，运行时先不动**，等上游成熟。
+>
+> **更新（2026-10-21）**：运行时已经换成 **sherpa-onnx 1.13.8**（提交 4a0c907）——
+> 进程内解码 SenseVoice int8、语言固定 `zh`、包体 825 MB → 252 MB，689 秒录音 34.8 s → 22.7 s。
+> 本篇的引擎对比数据仍然有效（它测的是模型，不是运行时）。
+> 显卡那条路同期实测否掉，见 [`CUDA实测记录.md`](CUDA实测记录.md)。
 
 ## 1. 背景
 
