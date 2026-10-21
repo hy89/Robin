@@ -26,13 +26,10 @@ use tauri_plugin_opener::OpenerExt;
 /// 界面需要的 ASR 运行信息。
 #[derive(Debug, Clone, Serialize)]
 pub struct AsrInfo {
-    pub backend_setting: String,
-    /// 主引擎路径（通用包里它是 CPU 构建）。
+    /// VAD 工具路径。
     pub executable: String,
-    /// 是否存在任意一个可用的引擎文件。
+    /// VAD 工具 + 模型文件是否齐。
     pub executable_exists: bool,
-    /// 本安装包实际内置的引擎 slug（如 `["cpu", "vulkan"]`），供设置页展示。
-    pub available_backends: Vec<String>,
     pub model: String,
     pub model_exists: bool,
 }
@@ -96,13 +93,8 @@ fn asr_info() -> Result<AsrInfo, String> {
         && app_config.asr_model.is_file()
         && app_config.asr_tokens.is_file();
     Ok(AsrInfo {
-        backend_setting: app_config.asr_backend.clone(),
         executable_exists,
         executable: app_config.asr_vad_exe.display().to_string(),
-        available_backends: asr::packaged_backends()
-            .iter()
-            .map(|backend| backend.slug().to_string())
-            .collect(),
         model_exists: app_config.asr_model.is_file(),
         model: app_config.asr_model.display().to_string(),
     })

@@ -62,9 +62,6 @@ pub struct AppConfig {
     /// VAD 可执行文件（`llama-funasr-vad.exe`），只用来出切分边界。
     #[serde(default)]
     pub asr_vad_exe: PathBuf,
-    /// ASR 后端：`auto`（自动探测）/ `cpu`。
-    #[serde(default = "default_asr_backend")]
-    pub asr_backend: String,
     /// 识别模式：`sensevoice`（快速，随包）/ `qwen3`（准确，按需下载）。
     #[serde(default = "default_asr_engine")]
     pub asr_engine: String,
@@ -134,10 +131,6 @@ pub fn default_log_retention_days() -> u64 {
     7
 }
 
-pub fn default_asr_backend() -> String {
-    "auto".into()
-}
-
 pub fn default_capture_system() -> bool {
     true
 }
@@ -160,7 +153,6 @@ impl Default for AppConfig {
                 .cloned()
                 .unwrap_or_else(|| exe_dir().join("Meetings")),
             asr_vad_exe: root.join("llama-funasr-vad.exe"),
-            asr_backend: default_asr_backend(),
             asr_engine: default_asr_engine(),
             asr_model: root.join("models/sensevoice-int8.onnx"),
             asr_tokens: root.join("models/sensevoice-tokens.txt"),
@@ -247,7 +239,6 @@ mod tests {
         assert_eq!(config.summary_concurrency, 3);
         assert_eq!(config.summary_interval_ms, 300);
         assert_eq!(config.log_retention_days, 7);
-        assert_eq!(config.asr_backend, "auto");
         assert_eq!(config.mic_device, None);
         assert_eq!(config.system_device, None);
         // 默认同时录电脑声音（开会时电脑里通常也在出声）。
@@ -265,7 +256,6 @@ mod tests {
         let parsed: AppConfig = serde_json::from_str(&json).unwrap();
         assert_eq!(parsed.summary_concurrency, config.summary_concurrency);
         assert_eq!(parsed.summary_interval_ms, config.summary_interval_ms);
-        assert_eq!(parsed.asr_backend, config.asr_backend);
         assert_eq!(parsed.asr_vad_exe, config.asr_vad_exe);
         assert_eq!(parsed.asr_tokens, config.asr_tokens);
     }
@@ -294,7 +284,6 @@ mod tests {
         assert_eq!(parsed.summary_concurrency, 3);
         assert_eq!(parsed.summary_interval_ms, 300);
         assert_eq!(parsed.log_retention_days, 7);
-        assert_eq!(parsed.asr_backend, "auto");
         assert_eq!(parsed.mic_device, None);
         assert_eq!(parsed.system_device, None);
         assert!(parsed.capture_system);

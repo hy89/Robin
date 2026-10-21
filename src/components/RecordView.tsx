@@ -354,9 +354,9 @@ export default function RecordView({ onOpenSettings, onOpenMeeting }: Props) {
 
         <div className="w-full max-w-lg rounded-xl border border-slate-200 bg-white px-4 py-3 text-xs text-slate-500">
           <div className="flex items-center justify-between gap-3">
-            <span>后端设置</span>
+            <span>识别模式</span>
             <span className="font-mono text-slate-700">
-              {info?.backend_setting ?? "—"}
+              {config?.asr_engine === "qwen3" ? "准确 · Qwen3-ASR" : "快速 · SenseVoice"}
             </span>
           </div>
           <div className="mt-2 flex items-center justify-between gap-3">

@@ -98,8 +98,8 @@ pub struct MeetingManifest {
     /// 生成纪要耗时（秒）。没生成过就是 `None`。
     #[serde(default)]
     pub summary_secs: Option<f64>,
-    /// 转写**实际**使用的推理后端（`CPU` / `Vulkan` / `CUDA`），
-    /// 不是设置里那个 `auto` —— 用户要看的是这次到底跑在哪。
+    /// 转写**实际**使用的推理后端。现在恒为 `CPU`；老清单里可能还有
+    /// `Vulkan` / `CUDA`（多引擎时代写的），读出来照原样显示，不猜。
     #[serde(default)]
     pub asr_backend: Option<String>,
     /// 实际跑推理的设备名，如 `NVIDIA GeForce GTX 1060`；CPU 后端没有设备名。
@@ -146,7 +146,7 @@ pub struct MeetingDetail {
     pub transcribe_secs: Option<f64>,
     /// 生成纪要耗时（秒）。
     pub summary_secs: Option<f64>,
-    /// 转写实际使用的推理后端（`CPU` / `Vulkan` / `CUDA`）。
+    /// 转写实际使用的推理后端。现在是 `CPU`，老清单可能是 `Vulkan` / `CUDA`。
     pub asr_backend: Option<String>,
     /// 实际跑推理的设备名。
     pub asr_device: Option<String>,

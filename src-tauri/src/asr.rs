@@ -75,19 +75,20 @@ impl Engine {
 
 /// 实际跑推理的设备。
 ///
-/// 目前只发 CPU 版：SenseVoice int8 在 16 线程上跑 689 秒录音只要 18.5 秒
-/// （37× 实时），没有上显卡的必要。保留 `Cuda` 是为了将来接大模型时不用改类型。
+/// **只有 CPU 一种。** 显卡这条路已经在真实硬件上试完了：GTX 1060 + 官方 sherpa-onnx
+/// CUDA 包（sm_61 能跑、显存也够），同一段 180 秒音频 SenseVoice 9.3 s → 17.6 s、
+/// Qwen3 61~86 s → 147.9 s，两个都更慢。原因是 int8 权重 + batch=1 + VAD 切成 30 秒
+/// 小段逐段解码，每段一次的显存搬运与 kernel 启动盖过了计算。
+/// 数据与推演见 `docs/开发与打包.md`「不做 GPU 加速」。别再往这个枚举里加变体。
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize)]
 pub enum Backend {
     Cpu,
-    Cuda,
 }
 
 impl Backend {
     pub fn label(&self) -> &'static str {
         match self {
             Backend::Cpu => "CPU",
-            Backend::Cuda => "CUDA",
         }
     }
 
@@ -95,15 +96,14 @@ impl Backend {
     pub fn slug(&self) -> &'static str {
         match self {
             Backend::Cpu => "cpu",
-            Backend::Cuda => "cuda",
         }
     }
 
     /// 从 slug 还原；不认识就返回 None（清单是外部文件，不轻信）。
+    /// 老清单里可能还留着 `cuda` / `vulkan`（当年多引擎时代写的），一律当没写。
     pub fn from_slug(slug: &str) -> Option<Backend> {
         match slug {
             "cpu" => Some(Backend::Cpu),
-            "cuda" => Some(Backend::Cuda),
             _ => None,
         }
     }
@@ -112,7 +112,6 @@ impl Backend {
     fn provider(&self) -> &'static str {
         match self {
             Backend::Cpu => "cpu",
-            Backend::Cuda => "cuda",
         }
     }
 }
@@ -134,11 +133,6 @@ impl RunInfo {
             None => self.backend.label().to_string(),
         }
     }
-}
-
-/// 本安装包内置的设备。CPU 版恒定可用；CUDA 版将来按是否带对应运行库判断。
-pub fn packaged_backends() -> Vec<Backend> {
-    vec![Backend::Cpu]
 }
 
 /// 转写引擎。四个路径都由配置提供，缺一个就在开跑前报出来，
@@ -530,10 +524,12 @@ mod tests {
     }
 
     /// 后端 slug 要能双向转换，未知值返回 None。
+    /// 老清单里的 `cuda` / `vulkan` 属于「不认识」，不能被当成可用后端。
     #[test]
     fn backend_slugs_roundtrip() {
         assert_eq!(Backend::from_slug("cpu"), Some(Backend::Cpu));
-        assert_eq!(Backend::from_slug("cuda"), Some(Backend::Cuda));
+        assert_eq!(Backend::Cpu.slug(), "cpu");
+        assert_eq!(Backend::from_slug("cuda"), None);
         assert_eq!(Backend::from_slug("vulkan"), None);
     }
 }

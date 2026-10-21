@@ -5,8 +5,6 @@ export interface AppConfig {
   storage_dir: string;
   asr_vad_exe: string;
   asr_tokens: string;
-  /** auto / cpu / vulkan / cuda */
-  asr_backend: string;
   /** `sensevoice`（快速，随包）/ `qwen3`（准确，按需下载）。 */
   asr_engine: string;
   asr_model: string;
@@ -46,11 +44,8 @@ export interface AppPaths {
 
 /** 与 Rust 侧 `AsrInfo` 对齐。 */
 export interface AsrInfo {
-  backend_setting: string;
   executable: string;
   executable_exists: boolean;
-  /** 本安装包实际内置的引擎 slug，如 `["cpu", "vulkan"]`。 */
-  available_backends: string[];
   model: string;
   model_exists: boolean;
 }
@@ -171,7 +166,7 @@ export interface MeetingDetail {
   transcribe_secs: number | null;
   /** 生成纪要耗时（秒）；没生成过为 null。 */
   summary_secs: number | null;
-  /** 转写**实际**使用的推理后端（CPU / Vulkan / CUDA），不是设置里的 auto。 */
+  /** 转写**实际**使用的推理后端。现在是 CPU，老清单可能是 Vulkan / CUDA。 */
   asr_backend: string | null;
   /** 实际跑推理的设备名，如 NVIDIA GeForce GTX 1060；CPU 后端为 null。 */
   asr_device: string | null;
@@ -182,7 +177,7 @@ export interface MeetingDetail {
 
 /** `asr-finished` 事件：这次转写实际跑在哪、跑了多久。 */
 export interface AsrFinished {
-  /** 后端名：CPU / Vulkan / CUDA。 */
+  /** 后端名：现在是 CPU。 */
   backend: string;
   /** 设备名，如 `NVIDIA GeForce GTX 1060`；CPU 后端为 null。 */
   device: string | null;
