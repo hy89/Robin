@@ -49,12 +49,30 @@ export const summaryPromptDefault = () =>
  * `manual = true` 表示由详情页手动发起：后端会把任务登记进侧栏、并发
  * `job-started` / `job-finished`，切页后还能找回。录音与导入流水线不传。
  */
-export const transcribeMeeting = (directory: string, manual = false) =>
-  invoke<Transcript>("transcribe_meeting", { directory, manual });
+export interface TranscribeOptions {
+  diarize: boolean;
+  speakers: number;
+}
+
+export const transcribeMeeting = (
+  directory: string,
+  manual = false,
+  options?: TranscribeOptions,
+) =>
+  invoke<Transcript>("transcribe_meeting", {
+    directory,
+    manual,
+    diarize: options?.diarize ?? false,
+    speakers: options?.speakers ?? 3,
+  });
 
 /** 导入一个外部音频：建会议目录、拷贝音频、转写、入库。 */
-export const importAudio = (audioPath: string) =>
-  invoke<ImportOutcome>("import_audio", { audioPath });
+export const importAudio = (audioPath: string, options?: TranscribeOptions) =>
+  invoke<ImportOutcome>("import_audio", {
+    audioPath,
+    diarize: options?.diarize ?? false,
+    speakers: options?.speakers ?? 3,
+  });
 
 /** 生成会议纪要（调设置里配的 OpenAI 兼容端点），返回 Markdown。 */
 export const generateSummary = (directory: string, manual = false) =>
@@ -108,6 +126,10 @@ export const exportMeeting = (
   target: string,
   summaryVersion: string | null = null,
 ) => invoke<void>("export_meeting", { directory, target, summaryVersion });
+
+/** 复制全文用的纯文本：`[00:01:12] 说话人 1：正文`，一行一段。 */
+export const transcriptText = (directory: string) =>
+  invoke<string>("transcript_text", { directory });
 
 /** 历史纪要版本列表（最新在前）。 */
 export const listSummaryVersions = (directory: string) =>

@@ -81,15 +81,13 @@ fn build_docx(detail: &MeetingDetail) -> Result<Vec<u8>> {
             true,
             28,
         )));
-        for segment in &detail.segments {
+        // 和复制 / Markdown 导出同一套格式：`[00:01:12] 说话人 1：正文`。
+        // 头部加粗，正文常规字重 —— 长稿子里扫时间点时更省眼。
+        for (head, body) in crate::history::transcript_entries(&detail.segments) {
             doc = doc.add_paragraph(
                 Paragraph::new()
-                    .add_run(text_run(
-                        &format!("{} · {}", segment.index, segment.range),
-                        true,
-                        21,
-                    ))
-                    .add_run(text_run(&segment.text, false, 21)),
+                    .add_run(text_run(&head, true, 21))
+                    .add_run(text_run(&body, false, 21)),
             );
         }
     } else if !detail.transcript_text.trim().is_empty() {
@@ -351,6 +349,7 @@ mod tests {
                 index: "1".into(),
                 range: "00:00:01.000 --> 00:00:03.000".into(),
                 text: "大家好".into(),
+                speaker: None,
             }],
             transcript_text: "大家好".into(),
             summary_markdown: "## 会议结论\n1. 决定按周例会推进\n\n## 待办事项\n- 甲：出方案\n"
@@ -486,6 +485,25 @@ mod tests {
         assert!(is_docx(Path::new("C:/x/会议.DOCX")));
         assert!(!is_docx(Path::new("C:/x/会议.md")));
         assert!(!is_docx(Path::new("C:/x/会议")));
+    }
+
+    /// 转写全文用 mac 风格：`[时:分:秒] 说话人 N：正文`；没分离时省略说话人。
+    #[test]
+    fn transcript_body_uses_time_speaker_text_lines() {
+        let tmp = tempfile::tempdir().unwrap();
+
+        let md = tmp.path().join("无说话人.md");
+        export(&sample_detail(), &md).unwrap();
+        let text = std::fs::read_to_string(&md).unwrap();
+        assert!(text.contains("[00:00:01] 大家好"), "实际：{text}");
+        assert!(!text.contains("说话人"));
+
+        let mut detail = sample_detail();
+        detail.segments[0].speaker = Some(2);
+        let md = tmp.path().join("有说话人.md");
+        export(&detail, &md).unwrap();
+        let text = std::fs::read_to_string(&md).unwrap();
+        assert!(text.contains("[00:00:01] 说话人 2：大家好"), "实际：{text}");
     }
 
     fn is_docx(path: &Path) -> bool {

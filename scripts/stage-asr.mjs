@@ -38,6 +38,9 @@ const MODELS = [
   { from: join("models", "sensevoice", "model.int8.onnx"), to: "sensevoice-int8.onnx" },
   { from: join("models", "sensevoice", "tokens.txt"), to: "sensevoice-tokens.txt" },
   { from: join("models", "funasr", "fsmn-vad.gguf"), to: "fsmn-vad.gguf" },
+  // 说话人分离（pyannote 分割 + 3D-Speaker 声纹），只有勾选时才用到
+  { from: join("models", "diarization", "segmentation.int8.onnx"), to: "diarization-segmentation.int8.onnx" },
+  { from: join("models", "diarization", "embedding.onnx"), to: "diarization-embedding.onnx" },
 ];
 
 /** 运行期必须和 exe 并排的 DLL。 */

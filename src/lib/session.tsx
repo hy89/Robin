@@ -62,6 +62,26 @@ export interface DetailTask {
   startedAt: number;
   /** 纪要的分段进度；转写没有百分比，为 null。 */
   progress: { stage: string; current: number; total: number } | null;
+  /** 转写任务的子阶段：`diarize` 表示正在区分说话人。 */
+  stage?: "diarize" | null;
+}
+
+/** 转写前的选项弹窗：录音停止 / 导入 / 重新转写共用。 */
+export type TranscribeKind = "recording" | "import" | "retranscribe";
+
+export interface TranscribePrompt {
+  kind: TranscribeKind;
+  /** 录音与重新转写时有会议目录。 */
+  directory?: string;
+  title?: string;
+  /** 导入时的源文件。 */
+  file?: string;
+}
+
+export interface TranscribeOptions {
+  diarize: boolean;
+  /** 会议人数，1~20。 */
+  speakers: number;
 }
 
 /** 刚结束的任务：侧栏留几秒，让不在详情页的用户知道跑完了。 */
@@ -153,6 +173,12 @@ export interface SessionValue {
   summarizeMeeting: (directory: string, title: string) => Promise<void>;
   /** 中断详情页发起的任务。 */
   cancelDetailTask: () => Promise<void>;
+  /** 有值时要弹「开始转写」选项框（录音停止 / 导入 / 重新转写共用）。 */
+  transcribePrompt: TranscribePrompt | null;
+  /** 用户确认选项：记住选择，然后按入口继续。 */
+  confirmTranscribe: (options: TranscribeOptions) => Promise<void>;
+  /** 用户点「稍后转写」：录音留在未转写；导入则什么都不做。 */
+  cancelTranscribePrompt: () => void;
   startRecording: (options: RecordingOptions) => Promise<void>;
   stopRecording: () => Promise<void>;
   pauseRecording: () => Promise<void>;
@@ -204,6 +230,7 @@ export function SessionProvider({ children }: { children: ReactNode }) {
   const [summarySecs, setSummarySecs] = useState<number | null>(null);
   const [summaryPlanned, setSummaryPlanned] = useState(false);
   const [detailTask, setDetailTask] = useState<DetailTask | null>(null);
+  const [transcribePrompt, setTranscribePromptState] = useState<TranscribePrompt | null>(null);
   const [finishedTask, setFinishedTask] = useState<FinishedTask | null>(null);
 
   /**
@@ -221,12 +248,19 @@ export function SessionProvider({ children }: { children: ReactNode }) {
    * 用 ref 保证「结束时该清谁、标题是什么」永远是最新的。
    */
   const detailTaskRef = useRef<DetailTask | null>(null);
+  /** 弹窗挂起时的入口信息；确认/取消时读它，避免闭包拿到旧 state。 */
+  const transcribePromptRef = useRef<TranscribePrompt | null>(null);
   /** 「已完成」提示的定时器；同时只有一个，重复结束直接覆盖。 */
   const finishedTimer = useRef<number | null>(null);
 
   const setTask = useCallback((next: DetailTask | null) => {
     detailTaskRef.current = next;
     setDetailTask(next);
+  }, []);
+
+  const setTranscribePrompt = useCallback((next: TranscribePrompt | null) => {
+    transcribePromptRef.current = next;
+    setTranscribePromptState(next);
   }, []);
 
   const bumpHistory = useCallback(
@@ -260,7 +294,12 @@ export function SessionProvider({ children }: { children: ReactNode }) {
    * 详情页的 setError 会落在一个不存在的组件上。
    */
   const startDetailTask = useCallback(
-    async (kind: DetailTaskKind, directory: string, title: string) => {
+    async (
+      kind: DetailTaskKind,
+      directory: string,
+      title: string,
+      options?: TranscribeOptions,
+    ) => {
       // 新一轮任务开始：清掉上一轮的「我点过停止」，否则这次失败会被误当成中断。
       cancelRequested.current = false;
       // 录音 / 自动转写 / 自动纪要也在跑时不允许插队：它们与手动任务共用
@@ -301,7 +340,7 @@ export function SessionProvider({ children }: { children: ReactNode }) {
 
       try {
         if (kind === "transcribe") {
-          await api.transcribeMeeting(directory, true);
+          await api.transcribeMeeting(directory, true, options);
         } else {
           await api.summarizeMeeting(directory, true);
         }
@@ -325,9 +364,12 @@ export function SessionProvider({ children }: { children: ReactNode }) {
     [notify, phase, setTask],
   );
 
+  /** 详情页点「重新转写」：先弹选项，确认后才真正开始。 */
   const retranscribeMeeting = useCallback(
-    (directory: string, title: string) => startDetailTask("transcribe", directory, title),
-    [startDetailTask],
+    async (directory: string, title: string) => {
+      setTranscribePrompt({ kind: "retranscribe", directory, title });
+    },
+    [setTranscribePrompt],
   );
 
   const summarizeMeeting = useCallback(
@@ -396,7 +438,18 @@ export function SessionProvider({ children }: { children: ReactNode }) {
           title: payload.title,
           startedAt: payload.started_at * 1000,
           progress: null,
+          stage: null,
         });
+      }),
+      listen<{ stage: string }>("asr-stage", (event) => {
+        if (event.payload.stage !== "diarize") return;
+        const active = detailTaskRef.current;
+        if (active && active.kind === "transcribe") {
+          setTask({ ...active, stage: "diarize" });
+        } else {
+          // 录音 / 导入流水线没有 detailTask，改状态文字即可。
+          setStatusText("正在区分说话人，请稍候…");
+        }
       }),
       listen<{
         stage: string;
@@ -464,6 +517,7 @@ export function SessionProvider({ children }: { children: ReactNode }) {
           title: snapshot.title,
           startedAt: snapshot.started_at * 1000,
           progress: null,
+          stage: null,
         });
       })
       .catch(() => {});
@@ -528,7 +582,7 @@ export function SessionProvider({ children }: { children: ReactNode }) {
   );
 
   const runTranscription = useCallback(
-    async (directory: string) => {
+    async (directory: string, options: TranscribeOptions) => {
       setError("");
       setWarning("");
       setNotice(null);
@@ -551,7 +605,7 @@ export function SessionProvider({ children }: { children: ReactNode }) {
       setSummaryPlanned(summaryIsPlanned(config));
 
       try {
-        await api.transcribeMeeting(directory);
+        await api.transcribeMeeting(directory, false, options);
       } catch (err) {
         if (cancelRequested.current) {
           setStatusText("已中断：这场会议没有转写结果");
@@ -581,8 +635,8 @@ export function SessionProvider({ children }: { children: ReactNode }) {
    * 之前这里是单独写的，压根没调 `generateSummary`，于是「自动生成纪要」
    * 在导入模式下静默失效：没有纪要、历史里没有纪要标签、流程条也少一格。
    */
-  const importAudio = useCallback(
-    async (path: string) => {
+  const runImport = useCallback(
+    async (path: string, options: TranscribeOptions) => {
       if (detailTaskRef.current) {
         notify({
           kind: "warning",
@@ -610,7 +664,7 @@ export function SessionProvider({ children }: { children: ReactNode }) {
 
       let directory: string;
       try {
-        const outcome = await api.importAudio(path);
+        const outcome = await api.importAudio(path, options);
         directory = outcome.directory;
         setMeetingDirectory(outcome.directory);
         setDurationSecs(outcome.transcript.duration_secs ?? 0);
@@ -634,6 +688,75 @@ export function SessionProvider({ children }: { children: ReactNode }) {
       setPhase("done");
     },
     [bumpHistory, clearLevels, clearRunInfo, notify, runSummaryStep],
+  );
+
+  /**
+   * 弹窗确认：记住这次的选择（下次预填），再按来源继续。
+   *
+   * 记住选择不是「默认开启」—— 下次弹窗默认值会变成这次勾的，但用户仍可改。
+   */
+  const confirmTranscribe = useCallback(
+    async (options: TranscribeOptions) => {
+      const prompt = transcribePromptRef.current;
+      if (!prompt) return;
+      setTranscribePrompt(null);
+
+      // 预填用，失败不影响本次任务。
+      api
+        .getConfig()
+        .then((config) =>
+          api.saveConfig({
+            ...config,
+            diarize: options.diarize,
+            diarize_speakers: options.speakers,
+          }),
+        )
+        .catch(() => {});
+
+      if (prompt.kind === "recording" && prompt.directory) {
+        await runTranscription(prompt.directory, options);
+      } else if (prompt.kind === "import" && prompt.file) {
+        await runImport(prompt.file, options);
+      } else if (prompt.kind === "retranscribe" && prompt.directory) {
+        await startDetailTask(
+          "transcribe",
+          prompt.directory,
+          prompt.title ?? "",
+          options,
+        );
+      }
+    },
+    [runImport, runTranscription, setTranscribePrompt, startDetailTask],
+  );
+
+  /** 用户点「稍后转写」：录音留在未转写；导入则什么都不做。 */
+  const cancelTranscribePrompt = useCallback(() => {
+    const prompt = transcribePromptRef.current;
+    setTranscribePrompt(null);
+    if (prompt?.kind === "recording") {
+      setPhase("idle");
+      setStatusText("录音已保存，本次没有转写");
+      setMeetingDirectory(prompt.directory ?? null);
+    } else if (prompt?.kind === "import") {
+      setPhase("idle");
+      setStatusText("");
+    }
+  }, [setTranscribePrompt]);
+
+  /** 「导入音频」只负责弹选项框；真正的拷贝 + 转写在 `runImport` 里。 */
+  const importAudio = useCallback(
+    async (path: string) => {
+      if (detailTaskRef.current) {
+        notify({
+          kind: "warning",
+          title: "有任务正在执行",
+          message: `「${detailTaskRef.current.title}」还在处理中，等它结束再导入。`,
+        });
+        return;
+      }
+      setTranscribePrompt({ kind: "import", file: path });
+    },
+    [notify, setTranscribePrompt],
   );
 
   const startRecording = useCallback(
@@ -679,13 +802,17 @@ export function SessionProvider({ children }: { children: ReactNode }) {
       setDurationSecs(outcome.duration_secs);
       // 录音已经落盘，即便转写失败，这场会议也该出现在历史里。
       bumpHistory();
-      await runTranscription(outcome.directory);
+      // 不直接转写：先问一句「要不要区分说话人、几个人」。
+      setMeetingDirectory(outcome.directory);
+      setPhase("idle");
+      setStatusText("录音已保存，等待选择转写方式");
+      setTranscribePrompt({ kind: "recording", directory: outcome.directory });
     } catch (err) {
       setError(String(err));
       setStatusText("");
       setPhase("error");
     }
-  }, [bumpHistory, clearLevels, notify, runTranscription]);
+  }, [bumpHistory, clearLevels, setTranscribePrompt]);
 
   const pauseRecording = useCallback(async () => {
     try {
@@ -749,6 +876,9 @@ export function SessionProvider({ children }: { children: ReactNode }) {
         phase === "summarizing",
       detailTask,
       finishedTask,
+      transcribePrompt,
+      confirmTranscribe,
+      cancelTranscribePrompt,
       retranscribeMeeting,
       summarizeMeeting,
       cancelDetailTask,
@@ -782,6 +912,9 @@ export function SessionProvider({ children }: { children: ReactNode }) {
       historyVersion,
       detailTask,
       finishedTask,
+      transcribePrompt,
+      confirmTranscribe,
+      cancelTranscribePrompt,
       retranscribeMeeting,
       summarizeMeeting,
       cancelDetailTask,

@@ -151,7 +151,12 @@ function DetailJobStatus({ onOpenMeeting }: { onOpenMeeting: (directory: string)
 
   if (task) {
     const elapsed = Math.max(0, Math.floor((now - task.startedAt) / 1000));
-    const action = task.kind === "summary" ? "生成纪要中" : "重新转写中";
+    const action =
+      task.kind === "summary"
+        ? "生成纪要中"
+        : task.stage === "diarize"
+          ? "区分说话人中"
+          : "重新转写中";
     const progress =
       task.progress && task.progress.total > 1
         ? ` · ${task.progress.current}/${task.progress.total}`

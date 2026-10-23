@@ -4,6 +4,7 @@ pub mod asr;
 pub mod audio;
 pub mod cancel;
 pub mod config;
+pub mod diarize;
 pub mod export;
 pub mod history;
 pub mod jobs;
@@ -280,6 +281,8 @@ async fn transcribe_meeting<R: Runtime>(
     app: AppHandle<R>,
     directory: String,
     manual: Option<bool>,
+    diarize: Option<bool>,
+    speakers: Option<u32>,
 ) -> Result<asr::Transcript, String> {
     let dir = PathBuf::from(&directory);
     let manifest = history::read_manifest(&dir)
@@ -303,7 +306,13 @@ async fn transcribe_meeting<R: Runtime>(
     cancel::begin();
     let started = Instant::now();
     let result = async {
-        let (transcript, run) = run_asr(&app, &audio).await?;
+        let (transcript, run) = run_asr(
+            &app,
+            &audio,
+            diarize.unwrap_or(false),
+            speakers.unwrap_or(3).clamp(1, 20),
+        )
+        .await?;
         finish_transcription(&dir, &transcript, &run)?;
         Ok::<_, String>(transcript)
     }
@@ -323,6 +332,8 @@ async fn transcribe_meeting<R: Runtime>(
 async fn import_audio<R: Runtime>(
     app: AppHandle<R>,
     audio_path: String,
+    diarize: Option<bool>,
+    speakers: Option<u32>,
 ) -> Result<ImportOutcome, String> {
     let app_config = config::load().map_err(|error| format!("{error:#}"))?;
     let source = PathBuf::from(&audio_path);
@@ -392,7 +403,14 @@ async fn import_audio<R: Runtime>(
     .map_err(|error| format!("{error:#}"))?;
 
     cancel::begin();
-    let (transcript, run) = match run_asr(&app, &audio).await {
+    let (transcript, run) = match run_asr(
+        &app,
+        &audio,
+        diarize.unwrap_or(false),
+        speakers.unwrap_or(3).clamp(1, 20),
+    )
+    .await
+    {
         Ok(result) => result,
         Err(error) => {
             // 转写失败（含被用户中断）也要把这场会议放进历史：
@@ -521,6 +539,18 @@ fn rename_meeting(directory: String, title: String) -> Result<(), String> {
         .map_err(|error| format!("{error:#}"))
 }
 
+/// 复制全文用的纯文本：`[00:01:12] 说话人 1：正文`，一行一段。
+///
+/// 格式和 Markdown / Word 导出同源（`history::transcript_entries`），
+/// 只是段间不空行，粘到聊天工具里更紧凑。
+#[tauri::command(async)]
+fn transcript_text(directory: String) -> Result<String, String> {
+    let detail = history::History::open_default()
+        .and_then(|db| db.get(Path::new(&directory)))
+        .map_err(|error| format!("{error:#}"))?;
+    Ok(detail.transcript_plain())
+}
+
 /// 把一场会议导出成 Markdown 或 Word（`.docx`）。
 ///
 /// 格式由**目标路径的扩展名**决定：`.docx` → Word，其它一律 Markdown。
@@ -632,14 +662,32 @@ fn default_storage_dir(data_dir: &Path) -> PathBuf {
 async fn run_asr<R: Runtime>(
     app: &AppHandle<R>,
     audio: &Path,
+    diarize: bool,
+    speakers: u32,
 ) -> Result<(asr::Transcript, asr::RunInfo), String> {
     let app_config = config::load().map_err(|error| format!("{error:#}"))?;
+    let diarize_options = diarize.then(|| diarize::Options {
+        segmentation: app_config.diarize_segmentation.clone(),
+        embedding: app_config.diarize_embedding.clone(),
+        speakers,
+        fast: true,
+        threads: if app_config.asr_threads == 0 {
+            4
+        } else {
+            app_config.asr_threads.min(16) as i32
+        },
+    });
+    let stage_handle = app.clone();
     let runner = AsrRunner {
         vad_exe: app_config.asr_vad_exe.clone(),
         vad: app_config.asr_vad.clone(),
         model: app_config.asr_model.clone(),
         tokens: app_config.asr_tokens.clone(),
         threads: app_config.asr_threads,
+        diarize: diarize_options,
+        on_stage: Some(std::sync::Arc::new(move |stage: &str| {
+            let _ = stage_handle.emit("asr-stage", serde_json::json!({ "stage": stage }));
+        })),
     };
     let prepared = audio::prepare_for_asr(audio).map_err(|error| {
         logging::error(format!("音频预处理失败（{}）：{error:#}", audio.display()));
@@ -848,6 +896,7 @@ pub fn run() {
             get_meeting,
             rename_meeting,
             export_meeting,
+            transcript_text,
             list_summary_versions,
             get_summary_version,
             delete_summary_version,

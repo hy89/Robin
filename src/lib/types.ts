@@ -7,6 +7,10 @@ export interface AppConfig {
   asr_tokens: string;
   /** 转写线程数；`0` = 自动（用满本机可用核数）。 */
   asr_threads: number;
+  /** 上次是否勾选「区分说话人」，只用来预填弹窗。 */
+  diarize: boolean;
+  /** 上次填的人数，预填弹窗用。 */
+  diarize_speakers: number;
   asr_model: string;
   asr_vad: string;
   provider: Provider;
@@ -76,6 +80,8 @@ export interface TranscriptSegment {
   /** 时间区间，如 `00:00:01.000 --> 00:00:03.000`。 */
   range: string;
   text: string;
+  /** 说话人序号（从 1 开始）；没做分离或未覆盖时为空。 */
+  speaker?: number | null;
 }
 
 /** 与 Rust 侧 `asr::Transcript` 对齐。 */

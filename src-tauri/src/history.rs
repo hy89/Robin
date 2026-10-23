@@ -451,6 +451,80 @@ fn has_summary(directory: &Path) -> bool {
     !read_text(&directory.join(SUMMARY_FILE)).trim().is_empty()
 }
 
+/// 转写正文的「mac 风格」拆行：每条是 `(头部, 正文)`。
+///
+/// 头部形如 `[00:01:12] 说话人 1：`，没做说话人分离时只留 `[00:01:12] `。
+/// 时间只到秒 —— 毫秒在阅读、粘贴、导出时都是噪音。
+/// 复制全文、Markdown 导出、Word 导出共用这一份，格式不会走偏。
+pub fn transcript_entries(segments: &[asr::Segment]) -> Vec<(String, String)> {
+    segments
+        .iter()
+        .map(|segment| {
+            let time = segment
+                .range
+                .split("-->")
+                .next()
+                .unwrap_or("")
+                .trim()
+                .split('.')
+                .next()
+                .unwrap_or("")
+                .to_string();
+            let head = match segment.speaker {
+                Some(speaker) => format!("[{time}] 说话人 {speaker}："),
+                None => format!("[{time}] "),
+            };
+            // 正文里的换行会把「一行一段」撑破。中文之间直接接上，
+            // 英文单词之间才补空格，否则会出现「脚本配 置」这种怪空格。
+            let body = flatten(&segment.text);
+            (head, body)
+        })
+        .collect()
+}
+
+/// 把多行正文压成一行：中文直接相连，英文单词之间补一个空格。
+fn flatten(text: &str) -> String {
+    let mut out: Vec<char> = Vec::with_capacity(text.len());
+    for character in text.chars() {
+        if character == '\n' || character == '\r' {
+            let previous = out.last().copied();
+            let needs_space = previous.is_some_and(|value| value.is_ascii_alphanumeric());
+            if needs_space {
+                out.push(' ');
+            }
+            continue;
+        }
+        out.push(character);
+    }
+    out.into_iter()
+        .collect::<String>()
+        .split_whitespace()
+        .collect::<Vec<_>>()
+        .join(" ")
+}
+
+impl MeetingDetail {
+    /// 复制到剪贴板用的纯文本：一行一段，中间不空行。
+    pub fn transcript_plain(&self) -> String {
+        if self.segments.is_empty() {
+            return self.transcript_text.trim().to_string();
+        }
+        transcript_entries(&self.segments)
+            .into_iter()
+            .map(|(head, body)| format!("{head}{body}"))
+            .collect::<Vec<_>>()
+            .join("\n")
+    }
+
+    /// 导出用的段落：每段一条，导出时再决定段间空不空行。
+    pub fn transcript_blocks(&self) -> Vec<String> {
+        transcript_entries(&self.segments)
+            .into_iter()
+            .map(|(head, body)| format!("{head}{body}"))
+            .collect()
+    }
+}
+
 /// 把转写 markdown 变成纯文本；解析不出分段时退回原文。
 fn plain_text(markdown: &str, segments: &[asr::Segment]) -> String {
     if segments.is_empty() {
@@ -742,11 +816,9 @@ pub fn export_markdown(detail: &MeetingDetail) -> String {
 
     if !detail.segments.is_empty() {
         out.push_str("## 转写全文\n\n");
-        for segment in &detail.segments {
-            out.push_str(&format!(
-                "**{} · {}**\n{}\n\n",
-                segment.index, segment.range, segment.text
-            ));
+        for block in detail.transcript_blocks() {
+            out.push_str(&block);
+            out.push_str("\n\n");
         }
     } else if !detail.transcript_text.trim().is_empty() {
         out.push_str("## 转写全文\n\n");
@@ -873,6 +945,38 @@ mod tests {
     use super::*;
     use chrono::TimeZone;
     use std::path::PathBuf;
+
+    fn segment(index: &str, speaker: Option<u32>, text: &str) -> asr::Segment {
+        asr::Segment {
+            index: index.into(),
+            range: "01:02:03.450 --> 01:02:09.000".into(),
+            text: text.into(),
+            speaker,
+        }
+    }
+
+    /// 复制 / 导出的统一格式：`[时:分:秒] 说话人 N：正文`，毫秒要抹掉。
+    #[test]
+    fn transcript_entries_use_second_precision_and_speaker_labels() {
+        let segments = vec![segment("1", Some(2), "大家好"), segment("2", None, "嗯")];
+        let entries = transcript_entries(&segments);
+        assert_eq!(entries[0].0, "[01:02:03] 说话人 2：");
+        assert_eq!(entries[0].1, "大家好");
+        // 没做分离时不留「说话人」字样，只留时间
+        assert_eq!(entries[1].0, "[01:02:03] ");
+        assert_eq!(entries[1].1, "嗯");
+    }
+
+    /// 正文里的换行会撑破「一行一段」：中文直接接上，英文补空格。
+    #[test]
+    fn transcript_entries_flatten_line_breaks() {
+        let entries = transcript_entries(&[segment("1", None, "第一行
+第二行  ")]);
+        assert_eq!(entries[0].1, "第一行第二行");
+        let entries = transcript_entries(&[segment("1", None, "hello
+world")]);
+        assert_eq!(entries[0].1, "hello world");
+    }
 
     /// v1 时期的建表语句：**没有 `imported` 列**。用来复现老库升级的坑。
     const LEGACY_V1_SCHEMA: &str = "
@@ -1582,7 +1686,8 @@ INSERT INTO meetings (directory, title, created_at, updated_at)
         assert!(markdown.contains("- 纪要耗时：8.3 秒\n"));
         assert!(markdown.contains("## 会议纪要\n\n## 会议结论\n预算通过"));
         assert!(markdown.contains("## 转写全文"));
-        assert!(markdown.contains("**1 · 00:00:01.000 --> 00:00:02.000**\n讨论了预算"));
+        // mac 风格：`[时:分:秒] 正文`；这一场没做说话人分离，所以没有「说话人 N」。
+        assert!(markdown.contains("[00:00:01] 讨论了预算"));
     }
 
     #[test]

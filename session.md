@@ -545,6 +545,7 @@ Tauri 的 NSIS 配置里**没有** `installDir` 字段（可选项只有 `templa
 |---|---|
 | `lib.rs` | Tauri 命令 + 事件接线（所有 `#[tauri::command]`） |
 | `asr.rs` | **VAD 切分（`llama-funasr-vad.exe` 子进程）+ sherpa-onnx 进程内解码 SenseVoice int8**；返回 `RunInfo`（后端 / 设备 / 耗时）。`Backend` 只有 `Cpu` |
+| `diarize.rs` | 说话人分离：**VAD 分段切 3 秒窗口 + 3D-Speaker 声纹 + 平均链接聚类**（sherpa 整段分离只留作对照）；`assign()` 把标签按时间覆盖贴到 ASR 分段。80 分钟 67 秒，旧方案 1412 秒 |
 | `jobs.rs` | 后台任务登记：同一时间只允许一个「重新转写 / 生成纪要」，`Guard` 出作用域自动清位；`manual` 区分详情页手动任务与录音流水线 |
 | `audio.rs` | **容器魔数识别 + MP4/M4A 解码成 WAV**（含 HE-AAC 降级） |
 | `recorder.rs` | 麦克风 + 系统声音采集，增量落 WAV |
@@ -568,6 +569,7 @@ Tauri 的 NSIS 配置里**没有** `installDir` 字段（可选项只有 `templa
 | `components/MeetingDetailView.tsx` | 会议详情：转写 tab + 纪要 tab、改名、导出、删除 |
 | `components/SettingsView.tsx` | 设置（大模型 / 录音设备 / 数据与日志） |
 | `components/SummaryVersionsDialog.tsx` | 纪要历史版本：查看 / 复制 / 导出 Markdown·Word / 删除 |
+| `components/TranscribeOptionsDialog.tsx` | 转写前选项：是否区分说话人 + 人数；停止录音 / 导入 / 重新转写共用 |
 
 ### 数据模型（**重要设计前提**）
 

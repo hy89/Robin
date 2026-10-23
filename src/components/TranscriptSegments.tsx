@@ -21,6 +21,11 @@ export default function TranscriptSegments({
           <span className="shrink-0 pt-0.5 font-mono text-xs text-slate-400">
             {startTime(segment.range)}
           </span>
+          {segment.speaker != null && (
+            <span className="h-fit shrink-0 rounded bg-indigo-50 px-1.5 py-0.5 text-[10px] text-indigo-600">
+              说话人 {segment.speaker}
+            </span>
+          )}
           <p className="selectable text-sm leading-relaxed text-slate-700">
             {segment.text}
           </p>

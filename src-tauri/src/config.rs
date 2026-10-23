@@ -56,6 +56,18 @@ pub struct AppConfig {
     #[serde(default)]
     pub asr_vad_exe: PathBuf,
     /// SenseVoice int8 的 ONNX 权重。
+    /// 说话人分离：分割模型（pyannote）。
+    #[serde(default)]
+    pub diarize_segmentation: PathBuf,
+    /// 说话人分离：声纹模型（3D-Speaker）。
+    #[serde(default)]
+    pub diarize_embedding: PathBuf,
+    /// 上次是否勾选「区分说话人」——只用来预填弹窗，不决定行为。
+    #[serde(default = "default_diarize")]
+    pub diarize: bool,
+    /// 上次填的人数，预填弹窗用。
+    #[serde(default = "default_diarize_speakers")]
+    pub diarize_speakers: u32,
     /// 转写线程数（`0` = 自动，按核数 - 2）。默认 4：SenseVoice 对线程数不敏感，
     /// 4 线程只比 16 线程慢 5%~10%，但 CPU 占用少一个数量级。
     #[serde(default = "default_asr_threads")]
@@ -129,6 +141,17 @@ fn default_asr_threads() -> u32 {
     4
 }
 
+/// 默认勾选「区分说话人」：分离已经降到 22 分钟多等 17 秒，
+/// 而说话人标签是纪要里最常被追问的信息。
+fn default_diarize() -> bool {
+    true
+}
+
+/// 弹窗里默认的人数。实测 3 人的会议最常见，用户可改成任意数字。
+fn default_diarize_speakers() -> u32 {
+    3
+}
+
 pub fn default_log_retention_days() -> u64 {
     7
 }
@@ -155,6 +178,10 @@ impl Default for AppConfig {
                 .cloned()
                 .unwrap_or_else(|| exe_dir().join("Meetings")),
             asr_vad_exe: root.join("llama-funasr-vad.exe"),
+            diarize_segmentation: root.join("models/diarization-segmentation.int8.onnx"),
+            diarize_embedding: root.join("models/diarization-embedding.onnx"),
+            diarize: default_diarize(),
+            diarize_speakers: default_diarize_speakers(),
             asr_threads: default_asr_threads(),
             asr_model: root.join("models/sensevoice-int8.onnx"),
             asr_tokens: root.join("models/sensevoice-tokens.txt"),
@@ -200,6 +227,8 @@ pub fn load() -> Result<AppConfig> {
     config.asr_model = defaults.asr_model;
     config.asr_tokens = defaults.asr_tokens;
     config.asr_vad = defaults.asr_vad;
+    config.diarize_segmentation = defaults.diarize_segmentation;
+    config.diarize_embedding = defaults.diarize_embedding;
     Ok(config)
 }
 

@@ -7,6 +7,7 @@ import {
   listSummaryVersions,
   renameMeeting,
   revealMeetingFolder,
+  transcriptText,
 } from "../lib/api";
 import { totalSecs } from "../lib/asr";
 import { formatDateTime, formatDuration, formatSeconds } from "../lib/format";
@@ -171,7 +172,10 @@ export default function MeetingDetailView({
 
   async function copyTranscript() {
     if (!detail) return;
-    await navigator.clipboard.writeText(detail.transcript_text);
+    // 后端统一格式：`[00:01:12] 说话人 1：正文`，没分离时省略说话人。
+    // 后端读盘失败（目录被移走）就退回内存里的纯文本，至少能复制出去。
+    const text = await transcriptText(directory).catch(() => detail.transcript_text);
+    await navigator.clipboard.writeText(text);
     setCopied("transcript");
     setTimeout(() => setCopied(""), 1500);
   }
@@ -241,9 +245,11 @@ export default function MeetingDetailView({
   const running = activeTask
     ? activeTask.kind === "transcribe"
       ? {
-          title: "正在转写",
+          title: activeTask.stage === "diarize" ? "正在区分说话人" : "正在转写",
           detail:
-            "本地识别中，长录音可能要几分钟。可以切到别的页面，任务不会中断。",
+            activeTask.stage === "diarize"
+              ? "正在按声纹把每段归到具体的人，长录音可能要一分钟。可以切到别的页面，任务不会中断。"
+              : "本地识别中，长录音可能要几分钟。可以切到别的页面，任务不会中断。",
           percent: null as number | null,
         }
       : {

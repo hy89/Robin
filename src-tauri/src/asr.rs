@@ -33,6 +33,9 @@ pub struct Segment {
     /// 时间区间，如 `00:00:01.380 --> 00:00:07.230`。
     pub range: String,
     pub text: String,
+    /// 说话人序号（从 1 开始）；没做分离或这段没覆盖时为 None。
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub speaker: Option<u32>,
 }
 
 #[derive(Debug, Clone, Serialize)]
@@ -120,6 +123,10 @@ pub struct AsrRunner {
     pub tokens: PathBuf,
     /// 请求的转写线程数（`0` = 自动）。真正用几线程还要按核数夹紧，见 [`threads`]。
     pub threads: u32,
+    /// 说话人分离；`None` 表示这次不做（用户没勾）。
+    pub diarize: Option<crate::diarize::Options>,
+    /// 阶段回调：ASR 完成后通知上层「要开始分离了」，界面好换文案。
+    pub on_stage: Option<std::sync::Arc<dyn Fn(&str) + Send + Sync>>,
 }
 
 impl AsrRunner {
@@ -168,7 +175,38 @@ impl AsrRunner {
             bail!("识别结果为空，没有可用于生成纪要的内容");
         }
 
-        let transcript = build_transcript(&pieces);
+        let mut transcript = build_transcript(&pieces);
+
+        // 说话人分离：失败只记日志，不推翻已经成功的转写。
+        if let Some(options) = &self.diarize {
+            if crate::cancel::is_cancelled() {
+                bail!(crate::cancel::CANCELLED_MESSAGE);
+            }
+            if let Some(on_stage) = &self.on_stage {
+                on_stage("diarize");
+            }
+            let diar_started = Instant::now();
+            match crate::diarize::run(audio, &pieces, options) {
+                Ok(labels) => {
+                    let speakers = crate::diarize::assign(&pieces, &labels);
+                    for (segment, speaker) in transcript.segments.iter_mut().zip(speakers) {
+                        // 分离内部是 0 基编号，界面上从「说话人 1」开始更符合直觉。
+                        segment.speaker = speaker.map(|index| index + 1);
+                    }
+                    transcript.markdown = render_markdown(&transcript.segments);
+                    logging::info(format!(
+                        "说话人分离完成：{} 段，{} 个说话人，耗时 {:.1}s",
+                        labels.len(),
+                        labels.iter().map(|label| label.speaker).max().map(|max| max + 1).unwrap_or(0),
+                        diar_started.elapsed().as_secs_f64()
+                    ));
+                }
+                Err(error) => {
+                    logging::error(format!("说话人分离失败，转写结果保留：{error:#}"));
+                }
+            }
+        }
+
         let secs = started.elapsed().as_secs_f64();
         logging::info(format!(
             "转写完成：{} 段，{} 字，耗时 {secs:.1}s",
@@ -314,7 +352,7 @@ fn parse_vad(stdout: &str) -> Vec<(f64, f64)> {
 ///
 /// 采样率原样返回：sherpa 的 `accept_waveform` 会按传入的采样率自己重采样，
 /// 所以 48 kHz 的录音不需要在这里先转 16 kHz。
-fn read_wav(path: &Path) -> Result<(i32, Vec<f32>)> {
+pub(crate) fn read_wav(path: &Path) -> Result<(i32, Vec<f32>)> {
     let mut reader = hound::WavReader::open(path)
         .with_context(|| format!("读取音频失败：{}", path.display()))?;
     let spec = reader.spec();
@@ -347,18 +385,17 @@ fn read_wav(path: &Path) -> Result<(i32, Vec<f32>)> {
 
 /// 把「起止秒 + 文本」拼成界面要的分段与 markdown。
 fn build_transcript(pieces: &[(f64, f64, String)]) -> Transcript {
-    let mut markdown = String::new();
-    let mut segments = Vec::with_capacity(pieces.len());
-    for (offset, (start, end, text)) in pieces.iter().enumerate() {
-        let index = (offset + 1).to_string();
-        let range = format!("{} --> {}", stamp(*start), stamp(*end));
-        markdown.push_str(&format!("**{index} · {range}**\n{text}\n\n"));
-        segments.push(Segment {
-            index,
-            range,
+    let segments: Vec<Segment> = pieces
+        .iter()
+        .enumerate()
+        .map(|(offset, (start, end, text))| Segment {
+            index: (offset + 1).to_string(),
+            range: format!("{} --> {}", stamp(*start), stamp(*end)),
             text: text.clone(),
-        });
-    }
+            speaker: None,
+        })
+        .collect();
+    let markdown = render_markdown(&segments);
     Transcript {
         text: pieces
             .iter()
@@ -369,6 +406,30 @@ fn build_transcript(pieces: &[(f64, f64, String)]) -> Transcript {
         segments,
         duration_secs: pieces.last().map(|(_, end, _)| *end),
     }
+}
+
+/// 把分段渲染回 markdown。转写时和「贴上说话人之后」共用，格式不会走偏。
+fn render_markdown(segments: &[Segment]) -> String {
+    let mut out = String::new();
+    for segment in segments {
+        match segment.speaker {
+            Some(speaker) => out.push_str(&format!(
+                "**{} · {} · 说话人 {}**
+{}
+
+",
+                segment.index, segment.range, speaker, segment.text
+            )),
+            None => out.push_str(&format!(
+                "**{} · {}**
+{}
+
+",
+                segment.index, segment.range, segment.text
+            )),
+        }
+    }
+    out
 }
 
 /// 秒 → `HH:MM:SS.mmm`。
@@ -401,9 +462,14 @@ pub fn parse_markdown(markdown: &str) -> Vec<Segment> {
         else {
             continue;
         };
-        let Some((index, range)) = inner.split_once(" · ") else {
-            continue;
-        };
+        let mut parts = inner.split(" · ");
+        let Some(index) = parts.next() else { continue };
+        let Some(range) = parts.next() else { continue };
+        // 第三段是可选的「说话人 N」；老文件没有这一段。
+        let speaker = parts
+            .next()
+            .and_then(|value| value.trim().strip_prefix("说话人 "))
+            .and_then(|value| value.trim().parse::<u32>().ok());
         let text = lines.collect::<Vec<_>>().join("\n").trim().to_string();
         if text.is_empty() {
             continue;
@@ -412,6 +478,7 @@ pub fn parse_markdown(markdown: &str) -> Vec<Segment> {
             index: index.trim().to_string(),
             range: range.trim().to_string(),
             text,
+            speaker,
         });
     }
     segments
@@ -466,6 +533,22 @@ mod tests {
         assert_eq!(transcript.text, "第一段\n第二段");
         assert_eq!(transcript.duration_secs, Some(21.56));
         assert_eq!(parse_markdown(&transcript.markdown), transcript.segments);
+    }
+
+    /// 说话人标签要能写进 markdown 再读回来；没有标签的老格式保持兼容。
+    #[test]
+    fn markdown_roundtrips_speaker_labels() {
+        let mut transcript = build_transcript(&[
+            (0.0, 1.5, "甲".to_string()),
+            (1.5, 3.0, "乙".to_string()),
+        ]);
+        transcript.segments[0].speaker = Some(2);
+        let markdown = render_markdown(&transcript.segments);
+
+        assert!(markdown.contains("· 说话人 2**"));
+        let parsed = parse_markdown(&markdown);
+        assert_eq!(parsed[0].speaker, Some(2));
+        assert_eq!(parsed[1].speaker, None);
     }
 
     /// 空结果集不该 panic，时长留 None。
