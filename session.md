@@ -39,7 +39,8 @@ ASR 用 **sherpa-onnx 1.13.8（进程内解码）+ SenseVoice int8 ONNX**，随�
 | **SenseVoice 模型（int8 ONNX + 词表）** | <https://huggingface.co/csukuangfj/sherpa-onnx-sense-voice-zh-en-ja-ko-yue-2024-07-17>（`model.int8.onnx` + `tokens.txt`） |
 | **VAD 可执行文件** | <https://github.com/modelscope/FunASR/releases>，标签 `runtime-llamacpp-v0.2.6`，Windows **AVX2** 包里的 `llama-funasr-vad.exe` |
 | **fsmn-vad 模型** | 同上（`download-funasr-model.sh vad`），或 <https://huggingface.co/FunAudioLLM/fsmn-vad-GGUF> |
-| **ASR 引擎与模型（本地）** | 放在本仓库的 `vendor/`（不入库，约 260 MB），见 §5.2 |
+| **说话人分离模型（v0.3.0）** | 分割 <https://huggingface.co/csukuangfj/sherpa-onnx-pyannote-segmentation-3-0>（`model.int8.onnx`）；声纹 <https://huggingface.co/csukuangfj/speaker-embedding-models>（`3dspeaker_speech_eres2net_base_200k_sv_zh-cn_16k-common.onnx`，39.6 MB）。下载后按 §5.2 的名字放进 `vendor/models/diarization/` |
+| **ASR 引擎与模型（本地）** | 放在本仓库的 `vendor/`（不入库，约 300 MB），见 §5.2 |
 
 > 参考 meetily 时**直接去它的仓库看**，本仓库不含它的副本。
 > 项目**不依赖任何仓库外的目录**：代码全在 `src/` `src-tauri/` `scripts/`，大文件在 `vendor/`。
@@ -388,13 +389,14 @@ cd src-tauri && cargo test --lib
 
 ### 5.2 ⚠️ staging：ASR 运行库、模型与 VAD 工具从哪来
 
-`npm run stage:asr`（= `scripts/stage-asr.mjs`）会去 **`vendor/`**（项目内、不入库，约 1.1 GB）下读：
+`npm run stage:asr`（= `scripts/stage-asr.mjs`）会去 **`vendor/`**（项目内、不入库，约 300 MB）下读：
 
 ```
 vendor/runtime/funasr/llama-funasr-vad.exe          # 只出切分边界
 vendor/runtime/sherpa/lib/{sherpa-onnx-c-api,onnxruntime}.{dll,lib}
 vendor/models/sensevoice/{model.int8.onnx,tokens.txt}
 vendor/models/funasr/fsmn-vad.gguf
+vendor/models/diarization/{segmentation.int8.onnx,embedding.onnx}   # v0.3.0 说话人分离
 ```
 
 `vendor/` 在 `.gitignore` 里。**换机器后这个目录是空的**，所以要么按上面的结构把文件放进去
@@ -408,6 +410,7 @@ vendor/models/funasr/fsmn-vad.gguf
 | `model.int8.onnx` + `tokens.txt` | <https://huggingface.co/csukuangfj/sherpa-onnx-sense-voice-zh-en-ja-ko-yue-2024-07-17>（国内把域名换成 `hf-mirror.com`，快得多） |
 | `fsmn-vad.gguf` | 同 FunASR 包的 `download-funasr-model.sh vad`，或 <https://huggingface.co/FunAudioLLM/fsmn-vad-GGUF> |
 | sherpa 运行库 | <https://github.com/k2-fsa/sherpa-onnx/releases> 标签 **v1.13.8**，`sherpa-onnx-v1.13.8-win-x64-shared-MD-Release-lib.tar.bz2` 里 `lib/` 下的 `.dll`/`.lib` |
+| `segmentation.int8.onnx` + `embedding.onnx` | 分割 <https://huggingface.co/csukuangfj/sherpa-onnx-pyannote-segmentation-3-0>（`model.int8.onnx` 改名）；声纹 <https://huggingface.co/csukuangfj/speaker-embedding-models>（`3dspeaker_speech_eres2net_base_200k_sv_zh-cn_16k-common.onnx` 改名）。同仓库有个 4 字节之差的 `..._base_sv_zh-cn_3dspeaker_16k.onnx`，别混 |
 
 > **版本必须对齐**：`Cargo.toml` 里的 `sherpa-onnx = "1.13"`（Cargo.lock 实锁 1.13.8）
 > 与 `vendor/runtime/sherpa/lib` 里的预编译库必须是**同一版**。升级时三处一起改：
