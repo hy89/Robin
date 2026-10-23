@@ -274,18 +274,73 @@ impl SummaryClient {
                 "要点共 {total_chars} 字符，超过汇总上限 {REDUCE_INPUT_CHARS}，第 {round} 轮合并"
             ));
             let max_tokens = self.config.summary_max_tokens.max(MIN_MAX_TOKENS);
-            let mut merged: Vec<String> = Vec::new();
-            for group in extracts.chunks(MERGE_GROUP) {
-                if group.len() == 1 {
-                    merged.push(group[0].clone());
-                    continue;
+            let groups: Vec<Vec<String>> = extracts
+                .chunks(MERGE_GROUP)
+                .map(|group| group.to_vec())
+                .collect();
+            // 单条的组不用请求，直接进结果；其余并发合并。
+            let mut merged: Vec<Option<String>> = groups
+                .iter()
+                .map(|group| (group.len() == 1).then(|| group[0].clone()))
+                .collect();
+            let pending: Vec<usize> = (0..groups.len())
+                .filter(|index| groups[*index].len() > 1)
+                .collect();
+
+            // 合并请求之间没有依赖，可以并行 —— 串行是对超长会议最没道理的等待。
+            // 仍按 `summary_concurrency` 限流、按 `summary_interval_ms` 错开，
+            // 和 map 阶段用同一套规则，不会额外撞服务商的 RPM。
+            let concurrency = self.config.summary_concurrency.clamp(1, pending.len().max(1));
+            let interval = Duration::from_millis(self.config.summary_interval_ms);
+            let mut set: JoinSet<(usize, Result<String>)> = JoinSet::new();
+            let mut next = 0usize;
+            let mut completed = 0usize;
+            let mut started = 0usize;
+
+            while completed < pending.len() {
+                while set.len() < concurrency && next < pending.len() {
+                    if started > 0 {
+                        tokio::time::sleep(interval).await;
+                    }
+                    started += 1;
+                    let index = pending[next];
+                    next += 1;
+                    let prompt = merge_prompt(&groups[index]);
+                    let client = self.client.clone();
+                    let config = self.config.clone();
+                    set.spawn(async move {
+                        let text = complete(&client, &config, prompt, max_tokens).await;
+                        (index, text)
+                    });
                 }
-                let text = complete(&self.client, &self.config, merge_prompt(group), max_tokens)
-                    .await
-                    .with_context(|| format!("第 {round} 轮要点合并失败"))?;
-                merged.push(text);
+
+                match set.join_next().await {
+                    Some(Ok((index, Ok(text)))) => {
+                        merged[index] = Some(text);
+                        completed += 1;
+                    }
+                    Some(Ok((_, Err(error)))) => {
+                        return Err(error).with_context(|| format!("第 {round} 轮要点合并失败"));
+                    }
+                    Some(Err(join_error)) => {
+                        return Err(anyhow!("要点合并任务异常：{join_error}"));
+                    }
+                    None => break,
+                }
             }
-            extracts = merged;
+
+            extracts = merged
+                .into_iter()
+                .enumerate()
+                .map(|(index, text)| {
+                    text.unwrap_or_else(|| {
+                        // 理论上不会发生：每个组要么预填、要么在循环里被填上。
+                        // 真发生了就退回原文，宁可长一点也不要少内容。
+                        groups[index].join("
+")
+                    })
+                })
+                .collect();
         }
     }
 

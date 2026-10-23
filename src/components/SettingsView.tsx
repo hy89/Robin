@@ -1,25 +1,15 @@
 import { useEffect, useState, type ReactNode } from "react";
 import { open } from "@tauri-apps/plugin-dialog";
-import { listen } from "@tauri-apps/api/event";
 import {
   appPaths,
   asrInfo,
   getConfig,
-  qwen3Delete,
-  qwen3Download,
-  qwen3Status,
   revealLogFolder,
   saveConfig,
   summaryPromptDefault,
 } from "../lib/api";
 
-import type {
-  AppConfig,
-  AppPaths,
-  AsrInfo,
-  Provider,
-  Qwen3Status,
-} from "../lib/types";
+import type { AppConfig, AppPaths, AsrInfo, Provider } from "../lib/types";
 import DevicePicker from "./DevicePicker";
 
 const PROVIDERS: { value: Provider; label: string }[] = [
@@ -32,68 +22,17 @@ export default function SettingsView() {
   const [info, setInfo] = useState<AsrInfo | null>(null);
   const [paths, setPaths] = useState<AppPaths | null>(null);
   const [saved, setSaved] = useState(false);
+  /** 有没有改了还没保存的项 —— 按钮常驻在底部，需要这个提示。 */
+  const [dirty, setDirty] = useState(false);
   const [error, setError] = useState("");
   const [logError, setLogError] = useState("");
   const [openingLogs, setOpeningLogs] = useState(false);
-  const [qwen3, setQwen3] = useState<Qwen3Status | null>(null);
-  const [downloading, setDownloading] = useState(false);
-  const [progress, setProgress] = useState<{ downloaded: number; total: number; file: string } | null>(
-    null,
-  );
-  const [downloadError, setDownloadError] = useState("");
 
   useEffect(() => {
     getConfig().then(setConfig).catch((e) => setError(String(e)));
     asrInfo().then(setInfo).catch(() => setInfo(null));
     appPaths().then(setPaths).catch(() => setPaths(null));
-    qwen3Status().then(setQwen3).catch(() => setQwen3(null));
   }, []);
-
-  // 模型下载：进度走事件，完成后刷新状态并自动切到「准确」。
-  useEffect(() => {
-    const onProgress = listen<{ downloaded: number; total: number; file: string }>(
-      "qwen3-progress",
-      (event) => setProgress(event.payload),
-    );
-    const onDone = listen("qwen3-download-done", () => {
-      setDownloading(false);
-      setProgress(null);
-      qwen3Status().then((next) => {
-        setQwen3(next);
-        if (next.installed) {
-          setConfig((current) => (current ? { ...current, asr_engine: "qwen3" } : current));
-        }
-      });
-    });
-    return () => {
-      onProgress.then((unlisten) => unlisten());
-      onDone.then((unlisten) => unlisten());
-    };
-  }, []);
-
-  async function startDownload() {
-    setDownloadError("");
-    setDownloading(true);
-    setProgress({ downloaded: qwen3?.bytes ?? 0, total: qwen3?.total ?? 0, file: "" });
-    try {
-      await qwen3Download();
-    } catch (e) {
-      setDownloadError(String(e));
-      setDownloading(false);
-      setProgress(null);
-    }
-  }
-
-  async function removeModel() {
-    setDownloadError("");
-    try {
-      await qwen3Delete();
-      setQwen3(await qwen3Status());
-      setConfig((current) => (current ? { ...current, asr_engine: "sensevoice" } : current));
-    } catch (e) {
-      setDownloadError(String(e));
-    }
-  }
 
   async function openLogs() {
     setLogError("");
@@ -116,8 +55,10 @@ export default function SettingsView() {
     return <div className="p-8 text-sm text-slate-400">加载中…</div>;
   }
 
-  const update = <K extends keyof AppConfig>(key: K, value: AppConfig[K]) =>
+  const update = <K extends keyof AppConfig>(key: K, value: AppConfig[K]) => {
     setConfig({ ...config, [key]: value });
+    setDirty(true);
+  };
 
   async function pickStorageDir() {
     if (!config) return;
@@ -130,6 +71,7 @@ export default function SettingsView() {
     setError("");
     try {
       await saveConfig(config);
+      setDirty(false);
       setSaved(true);
       setTimeout(() => setSaved(false), 1500);
     } catch (e) {
@@ -146,8 +88,13 @@ export default function SettingsView() {
     }
   }
 
+  // 和 Rust 侧 `resolve_threads` 同一套规则：留两个核，封顶 16。
+  const cores = navigator.hardwareConcurrency || 4;
+  const maxThreads = Math.max(1, Math.min(cores - 2, 16));
+
   return (
-    <div className="h-full overflow-y-auto">
+    <div className="flex h-full flex-col">
+      <div className="min-h-0 flex-1 overflow-y-auto">
       <div className="mx-auto max-w-2xl space-y-6 p-8">
         <div>
           <h1 className="text-lg font-semibold text-slate-800">设置</h1>
@@ -263,7 +210,7 @@ export default function SettingsView() {
                 />
                 <div className="flex items-center justify-between gap-3">
                   <span className="text-[11px] text-slate-400">
-                    改完记得点下面的「保存设置」
+                    改完点底部的「保存设置」
                   </span>
                   <button
                     type="button"
@@ -331,109 +278,62 @@ export default function SettingsView() {
         {/* 语音识别 */}
         <section className="rounded-2xl border border-slate-200 bg-white p-5">
           <h2 className="text-sm font-semibold text-slate-700">语音识别</h2>
+          <p className="mt-1 text-xs text-slate-400">
+            SenseVoice int8，本地运行。这里只影响转写时占用多少 CPU。
+          </p>
 
           <div className="mt-4 space-y-4">
-            <Field label="识别模式">
-              <div className="space-y-2">
+            <Field label="CPU 占用">
+              <div className="grid grid-cols-2 gap-2 sm:grid-cols-4">
                 {(
                   [
-                    {
-                      value: "sensevoice",
-                      title: "快速（默认）",
-                      note: "22 分钟的会议约 50 秒转完。日常会议够用。",
-                      ready: true,
-                    },
-                    {
-                      value: "qwen3",
-                      title: "准确",
-                      note: qwen3?.installed
-                        ? "约慢 18 倍，中英夹杂的产品名与标点更准。"
-                        : "约慢 18 倍，中英夹杂的产品名与标点更准。首次使用需下载约 1 GB 模型。",
-                      ready: Boolean(qwen3?.installed),
-                    },
+                    { value: 2, title: "省电", note: "风扇最安静" },
+                    { value: 4, title: "均衡", note: "默认" },
+                    { value: 8, title: "高性能", note: "转写更快" },
+                    { value: 0, title: "自动", note: "用满本机" },
                   ] as const
-                ).map((mode) => {
-                  const active = config.asr_engine === mode.value;
+                ).map((preset) => {
+                  const active = config.asr_threads === preset.value;
+                  const threads = Math.min(
+                    preset.value === 0 ? maxThreads : preset.value,
+                    maxThreads,
+                  );
                   return (
-                    <label
-                      key={mode.value}
-                      className={`flex items-start gap-3 rounded-xl border p-3 ${
-                        mode.ready
-                          ? "cursor-pointer border-slate-200 hover:border-indigo-300"
-                          : "border-slate-100 bg-slate-50"
+                    <button
+                      key={preset.value}
+                      type="button"
+                      onClick={() => update("asr_threads", preset.value)}
+                      aria-pressed={active}
+                      className={`rounded-xl border px-3 py-2 text-left transition-colors ${
+                        active
+                          ? "border-indigo-300 bg-indigo-50 text-indigo-700"
+                          : "border-slate-200 text-slate-600 hover:border-indigo-200"
                       }`}
                     >
-                      <input
-                        type="radio"
-                        name="asr-engine"
-                        className="mt-1"
-                        checked={active}
-                        disabled={!mode.ready}
-                        onChange={() => update("asr_engine", mode.value)}
-                      />
-                      <span>
-                        <span className="block text-sm text-slate-700">{mode.title}</span>
-                        <span className="block text-xs text-slate-400">{mode.note}</span>
+                      <span className="block text-sm">{preset.title}</span>
+                      <span className="block text-[11px] opacity-70">
+                        {threads} 线程 · {preset.note}
                       </span>
-                    </label>
+                    </button>
                   );
                 })}
               </div>
 
-              <div className="mt-3 space-y-2">
-                {downloading && progress && (
-                  <div>
-                    <div className="h-1.5 w-full overflow-hidden rounded-full bg-slate-100">
-                      <div
-                        className="h-full bg-indigo-500 transition-[width]"
-                        style={{
-                          width: `${
-                            progress.total
-                              ? Math.min(100, (progress.downloaded / progress.total) * 100)
-                              : 0
-                          }%`,
-                        }}
-                      />
-                    </div>
-                    <p className="mt-1 text-xs text-slate-400">
-                      正在下载 {progress.file || "模型"}…
-                      {(progress.downloaded / 1024 / 1024).toFixed(0)} /{" "}
-                      {(progress.total / 1024 / 1024).toFixed(0)} MB
-                    </p>
-                  </div>
-                )}
-
-                {!downloading && !qwen3?.installed && (
-                  <button
-                    type="button"
-                    onClick={startDownload}
-                    className="rounded-lg border border-indigo-200 bg-indigo-50 px-3 py-1.5 text-xs text-indigo-700 hover:bg-indigo-100"
-                  >
-                    下载「准确」模型（约 {((qwen3?.total ?? 0) / 1024 / 1024).toFixed(0)} MB）
-                  </button>
-                )}
-
-                {!downloading && qwen3?.installed && (
-                  <button
-                    type="button"
-                    onClick={removeModel}
-                    className="rounded-lg border border-slate-200 px-3 py-1.5 text-xs text-slate-500 hover:bg-slate-50"
-                  >
-                    删除模型（释放 {(qwen3.total / 1024 / 1024).toFixed(0)} MB）
-                  </button>
-                )}
-
-                {downloadError && (
-                  <p className="rounded-lg bg-amber-50 px-3 py-2 text-xs text-amber-700">
-                    下载失败：{downloadError}
-                  </p>
-                )}
-              </div>
+              <p className="mt-2 text-xs text-slate-400">
+                本机 {cores} 个逻辑核，最多可用 {maxThreads} 个（留两个给界面和录音）。
+                线程越多转写越快，CPU 占用也越高；SenseVoice 对线程不敏感，
+                4 线程通常只比 16 线程慢 5%~10%。
+              </p>
+              {cores <= 2 && (
+                <p className="mt-1 text-xs text-amber-600">
+                  核数太少，所有档位都会自动压到 1 线程。
+                </p>
+              )}
             </Field>
 
             {info && (!info.executable_exists || !info.model_exists) && (
               <p className="rounded-lg bg-amber-50 px-3 py-2 text-xs text-amber-700">
-                语音识别引擎文件缺失，转写会失败。请重新安装，或检查安装包是否完整。
+                语音识别文件缺失，转写会失败。请重新安装，或检查安装包是否完整。
               </p>
             )}
           </div>
@@ -523,13 +423,19 @@ export default function SettingsView() {
           </div>
         </section>
 
-        {error && (
-          <p className="rounded-lg bg-red-50 px-3 py-2 text-sm text-red-600">
-            {error}
-          </p>
-        )}
+      </div>
+      </div>
 
-        <div className="flex justify-end">
+      {/* 固定在底部：设置项很长，保存按钮不该跟着滚走。 */}
+      <div className="shrink-0 border-t border-slate-200 bg-white px-8 py-3">
+        <div className="mx-auto flex max-w-2xl items-center gap-3">
+          {error ? (
+            <span className="min-w-0 flex-1 truncate text-xs text-red-600">{error}</span>
+          ) : dirty ? (
+            <span className="mr-auto text-xs text-amber-600">有未保存的修改</span>
+          ) : (
+            <span className="mr-auto" />
+          )}
           <button
             onClick={handleSave}
             className="rounded-lg bg-indigo-600 px-5 py-2 text-sm font-medium text-white transition-colors hover:bg-indigo-700"

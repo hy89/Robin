@@ -31,13 +31,6 @@ pub fn resource_dir() -> PathBuf {
     RESOURCE_DIR.get().cloned().unwrap_or_else(exe_dir)
 }
 
-/// Qwen3 模型目录。放在安装目录下的 `models/qwen3/`：
-/// 卸载时 NSIS 只做非递归 `RMDir`（空了才删），这个子目录里还有文件，所以会保留下来；
-/// 重装后不用重新下载 1 GB。
-pub fn qwen3_dir() -> PathBuf {
-    resource_dir().join("models").join("qwen3")
-}
-
 /// 可执行文件所在目录，也就是**安装目录**（未注入资源目录时的回退）。
 ///
 /// 默认会议目录挂在它下面（见 `Default::default`），所以它必须是 ASCII ——
@@ -62,10 +55,11 @@ pub struct AppConfig {
     /// VAD 可执行文件（`llama-funasr-vad.exe`），只用来出切分边界。
     #[serde(default)]
     pub asr_vad_exe: PathBuf,
-    /// 识别模式：`sensevoice`（快速，随包）/ `qwen3`（准确，按需下载）。
-    #[serde(default = "default_asr_engine")]
-    pub asr_engine: String,
     /// SenseVoice int8 的 ONNX 权重。
+    /// 转写线程数（`0` = 自动，按核数 - 2）。默认 4：SenseVoice 对线程数不敏感，
+    /// 4 线程只比 16 线程慢 5%~10%，但 CPU 占用少一个数量级。
+    #[serde(default = "default_asr_threads")]
+    pub asr_threads: u32,
     pub asr_model: PathBuf,
     /// SenseVoice 词表。
     #[serde(default)]
@@ -127,6 +121,14 @@ pub fn default_summary_max_tokens() -> u32 {
     8192
 }
 
+/// 默认转写线程数。
+///
+/// 实测（22.7 分钟会议，20 逻辑核）：4 线程 48.8s / 16 线程 45.4s —— 只差 7%，
+/// 但 CPU 从 14 核降到 4 核。SenseVoice 是小模型、分段又短，线程加多了基本是白烧。
+fn default_asr_threads() -> u32 {
+    4
+}
+
 pub fn default_log_retention_days() -> u64 {
     7
 }
@@ -153,7 +155,7 @@ impl Default for AppConfig {
                 .cloned()
                 .unwrap_or_else(|| exe_dir().join("Meetings")),
             asr_vad_exe: root.join("llama-funasr-vad.exe"),
-            asr_engine: default_asr_engine(),
+            asr_threads: default_asr_threads(),
             asr_model: root.join("models/sensevoice-int8.onnx"),
             asr_tokens: root.join("models/sensevoice-tokens.txt"),
             asr_vad: root.join("models/fsmn-vad.gguf"),
@@ -172,10 +174,6 @@ impl Default for AppConfig {
             log_retention_days: default_log_retention_days(),
         }
     }
-}
-
-fn default_asr_engine() -> String {
-    "sensevoice".into()
 }
 
 pub fn config_path() -> Option<PathBuf> {
@@ -238,6 +236,8 @@ mod tests {
         let config = AppConfig::default();
         assert_eq!(config.summary_concurrency, 3);
         assert_eq!(config.summary_interval_ms, 300);
+        // 默认 4 线程：只比满线程慢 7%，CPU 占用少一个数量级
+        assert_eq!(config.asr_threads, 4);
         assert_eq!(config.log_retention_days, 7);
         assert_eq!(config.mic_device, None);
         assert_eq!(config.system_device, None);
@@ -256,6 +256,7 @@ mod tests {
         let parsed: AppConfig = serde_json::from_str(&json).unwrap();
         assert_eq!(parsed.summary_concurrency, config.summary_concurrency);
         assert_eq!(parsed.summary_interval_ms, config.summary_interval_ms);
+        assert_eq!(parsed.asr_threads, config.asr_threads);
         assert_eq!(parsed.asr_vad_exe, config.asr_vad_exe);
         assert_eq!(parsed.asr_tokens, config.asr_tokens);
     }

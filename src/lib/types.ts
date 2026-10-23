@@ -5,8 +5,8 @@ export interface AppConfig {
   storage_dir: string;
   asr_vad_exe: string;
   asr_tokens: string;
-  /** `sensevoice`（快速，随包）/ `qwen3`（准确，按需下载）。 */
-  asr_engine: string;
+  /** 转写线程数；`0` = 自动（用满本机可用核数）。 */
+  asr_threads: number;
   asr_model: string;
   asr_vad: string;
   provider: Provider;
@@ -43,19 +43,30 @@ export interface AppPaths {
 }
 
 /** 与 Rust 侧 `AsrInfo` 对齐。 */
+/** 详情页手动任务的快照（后端 `job_state` 的返回）。 */
+export interface JobSnapshot {
+  kind: "transcribe" | "summary";
+  directory: string;
+  title: string;
+  /** Unix 秒。 */
+  started_at: number;
+}
+
+/** 一个历史纪要版本（文件在会议目录的 `summaries/` 下）。 */
+export interface SummaryVersion {
+  /** 文件名，例如 `2026-10-22 10-31-05.md`。 */
+  file: string;
+  /** 显示用的归档时间。 */
+  created_at: string;
+  /** 正文字符数。 */
+  chars: number;
+}
+
 export interface AsrInfo {
   executable: string;
   executable_exists: boolean;
   model: string;
   model_exists: boolean;
-}
-
-/** Qwen3 模型的下载状态（后端 `qwen3_status` 的返回）。 */
-export interface Qwen3Status {
-  installed: boolean;
-  bytes: number;
-  total: number;
-  dir: string;
 }
 
 /** 与 Rust 侧 `asr::Segment` 对齐。 */

@@ -6,8 +6,9 @@ import type {
   AudioDeviceList,
   ImportOutcome,
   MeetingDetail,
+  JobSnapshot,
   MeetingSummary,
-  Qwen3Status,
+  SummaryVersion,
   RecordingOptions,
   RecordingOutcome,
   RecordingSnapshot,
@@ -36,30 +37,35 @@ export const cancelJob = () => invoke<void>("cancel_job");
 /** 当前 ASR 运行信息（设置页自检用）。 */
 export const asrInfo = () => invoke<AsrInfo>("asr_info");
 
-/** Qwen3 模型的下载状态（不联网，只看磁盘）。 */
-export const qwen3Status = () => invoke<Qwen3Status>("qwen3_status");
-
-/** 下载 Qwen3 模型；进度走 `qwen3-progress` 事件。可重复调用，已下完的文件会跳过。 */
-export const qwen3Download = () => invoke<void>("qwen3_download");
-
-/** 删除已下载的 Qwen3 模型。 */
-export const qwen3Delete = () => invoke<void>("qwen3_delete");
 
 /** 内置的会议纪要提示词（设置页「恢复默认」用）。 */
 export const summaryPromptDefault = () =>
   invoke<string>("summary_prompt_default");
 
 /** 转写一场会议（读目录里清单记录的音频，转写完落盘并入库）。 */
-export const transcribeMeeting = (directory: string) =>
-  invoke<Transcript>("transcribe_meeting", { directory });
+/**
+ * 转写一场会议。
+ *
+ * `manual = true` 表示由详情页手动发起：后端会把任务登记进侧栏、并发
+ * `job-started` / `job-finished`，切页后还能找回。录音与导入流水线不传。
+ */
+export const transcribeMeeting = (directory: string, manual = false) =>
+  invoke<Transcript>("transcribe_meeting", { directory, manual });
 
 /** 导入一个外部音频：建会议目录、拷贝音频、转写、入库。 */
 export const importAudio = (audioPath: string) =>
   invoke<ImportOutcome>("import_audio", { audioPath });
 
 /** 生成会议纪要（调设置里配的 OpenAI 兼容端点），返回 Markdown。 */
-export const generateSummary = (directory: string) =>
-  invoke<string>("generate_summary", { directory });
+export const generateSummary = (directory: string, manual = false) =>
+  invoke<string>("generate_summary", { directory, manual });
+
+/** 详情页手动发起纪要生成（任务会登记到侧栏）。 */
+export const summarizeMeeting = (directory: string, manual = true) =>
+  generateSummary(directory, manual);
+
+/** 当前是否有详情页发起的后台任务在跑；窗口重载后用它恢复任务条。 */
+export const jobState = () => invoke<JobSnapshot | null>("job_state");
 
 /** 列出可选的麦克风与扬声器设备。 */
 export const listAudioDevices = () =>
@@ -93,8 +99,27 @@ export const renameMeeting = (directory: string, title: string) =>
   invoke<void>("rename_meeting", { directory, title });
 
 /** 把一场会议导成 Markdown 写到 target（路径由保存对话框给出）。 */
-export const exportMeeting = (directory: string, target: string) =>
-  invoke<void>("export_meeting", { directory, target });
+/**
+ * 导出会议。`summaryVersion` 非空时用那一版历史纪要的正文，
+ * 转写仍是当前稿。
+ */
+export const exportMeeting = (
+  directory: string,
+  target: string,
+  summaryVersion: string | null = null,
+) => invoke<void>("export_meeting", { directory, target, summaryVersion });
+
+/** 历史纪要版本列表（最新在前）。 */
+export const listSummaryVersions = (directory: string) =>
+  invoke<SummaryVersion[]>("list_summary_versions", { directory });
+
+/** 读某一版历史纪要的正文。 */
+export const getSummaryVersion = (directory: string, file: string) =>
+  invoke<string>("get_summary_version", { directory, file });
+
+/** 删掉某一版历史纪要（不动当前版本）。 */
+export const deleteSummaryVersion = (directory: string, file: string) =>
+  invoke<void>("delete_summary_version", { directory, file });
 
 /** 删除整场会议（目录 + 索引）。 */
 export const deleteMeeting = (directory: string) =>

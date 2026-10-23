@@ -128,6 +128,91 @@ function JobStatus({ onOpenMeeting }: { onOpenMeeting: (directory: string) => vo
   return <div className={`mx-2 mb-2 rounded-lg px-3 py-2 ${tone.box}`}>{content}</div>;
 }
 
+/**
+ * 详情页发起的任务（重新转写 / 生成纪要）。
+ *
+ * 和 `JobStatus` 分开：那个只反映「录音 → 转写 → 纪要」流水线，任务状态在
+ * Session 的 `phase` 里；这个是用户从会议详情页手动点出来的，任务本身还在后端跑。
+ * 切到设置或录音页时，这是唯一能看见它、并且能回到那场会议的入口。
+ */
+function DetailJobStatus({ onOpenMeeting }: { onOpenMeeting: (directory: string) => void }) {
+  const session = useSession();
+  const task = session.detailTask;
+  const finished = session.finishedTask;
+  const [now, setNow] = useState(() => Date.now());
+
+  // 只为了让「已运行 N 秒」往前走；任务结束就停掉，不空转。
+  useEffect(() => {
+    if (!task) return;
+    setNow(Date.now());
+    const timer = window.setInterval(() => setNow(Date.now()), 1000);
+    return () => window.clearInterval(timer);
+  }, [task]);
+
+  if (task) {
+    const elapsed = Math.max(0, Math.floor((now - task.startedAt) / 1000));
+    const action = task.kind === "summary" ? "生成纪要中" : "重新转写中";
+    const progress =
+      task.progress && task.progress.total > 1
+        ? ` · ${task.progress.current}/${task.progress.total}`
+        : "";
+    return (
+      <div className="mx-2 mb-2">
+        <button
+          onClick={() => onOpenMeeting(task.directory)}
+          className="w-full rounded-lg bg-indigo-50 px-3 py-2 text-left transition-opacity hover:opacity-80"
+        >
+          <div className="flex items-center gap-2">
+            <span className="h-3 w-3 shrink-0 animate-spin rounded-full border-2 border-indigo-200 border-t-indigo-600" />
+            <span className="truncate text-xs text-indigo-700">
+              {action} · {task.title}
+            </span>
+            <span className="ml-auto shrink-0 font-mono text-xs text-indigo-600">
+              {formatDuration(elapsed)}
+              {progress}
+            </span>
+          </div>
+          <span className="mt-0.5 block text-[11px] text-indigo-600/80">
+            点击回到这场会议
+          </span>
+        </button>
+      </div>
+    );
+  }
+
+  if (!finished) return null;
+
+  const failed = !finished.cancelled && Boolean(finished.error);
+  const tone = failed
+    ? { box: "bg-red-50", text: "text-red-700", note: "text-red-600/80" }
+    : finished.cancelled
+      ? { box: "bg-amber-50", text: "text-amber-700", note: "text-amber-600/80" }
+      : { box: "bg-emerald-50", text: "text-emerald-700", note: "text-emerald-600/80" };
+  const label = failed
+    ? `${finished.kind === "summary" ? "生成纪要" : "重新转写"}失败`
+    : finished.cancelled
+      ? "已中断"
+      : `${finished.kind === "summary" ? "纪要已生成" : "转写已完成"}`;
+
+  return (
+    <div className="mx-2 mb-2">
+      <button
+        onClick={() => onOpenMeeting(finished.directory)}
+        className={`w-full rounded-lg px-3 py-2 text-left transition-opacity hover:opacity-80 ${tone.box}`}
+      >
+        <span className={`block truncate text-xs ${tone.text}`}>
+          {label} · {finished.title}
+        </span>
+        <span className={`mt-0.5 block text-[11px] ${tone.note}`}>
+          {finished.secs != null && !failed
+            ? `耗时 ${formatSeconds(finished.secs)} · 点击查看`
+            : "点击查看"}
+        </span>
+      </button>
+    </div>
+  );
+}
+
 /** 来源标签：这场会议是本应用录的，还是导入的外部音频。 */
 function SourceTag({ imported }: { imported: boolean }) {
   return (
@@ -329,6 +414,7 @@ export default function Sidebar({
       <MeetingList selected={selectedMeeting} onSelect={onSelectMeeting} />
 
       <JobStatus onOpenMeeting={onSelectMeeting} />
+      <DetailJobStatus onOpenMeeting={onSelectMeeting} />
 
       <div className="border-t border-slate-200 p-2">
         <button

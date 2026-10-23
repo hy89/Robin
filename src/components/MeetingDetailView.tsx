@@ -1,19 +1,18 @@
-import { useCallback, useEffect, useRef, useState } from "react";
-import { listen } from "@tauri-apps/api/event";
+import { useCallback, useEffect, useState } from "react";
 import { confirm, save } from "@tauri-apps/plugin-dialog";
 import {
   deleteMeeting,
   exportMeeting,
-  generateSummary,
   getMeeting,
+  listSummaryVersions,
   renameMeeting,
   revealMeetingFolder,
-  transcribeMeeting,
 } from "../lib/api";
-import { describeBackend, totalSecs } from "../lib/asr";
+import { totalSecs } from "../lib/asr";
 import { formatDateTime, formatDuration, formatSeconds } from "../lib/format";
 import { useSession } from "../lib/session";
 import type { MeetingDetail } from "../lib/types";
+import SummaryVersionsDialog from "./SummaryVersionsDialog";
 import TranscriptSegments from "./TranscriptSegments";
 
 interface Props {
@@ -26,7 +25,7 @@ interface Props {
 }
 
 type Tab = "transcript" | "summary";
-type Busy = "" | "rename" | "delete" | "transcribe" | "summary" | "export";
+type Busy = "" | "rename" | "delete" | "export";
 
 /** 标题里 Windows 不允许的字符换成空格，避免保存对话框里出现非法默认名。 */
 function safeFileName(title: string): string {
@@ -54,27 +53,9 @@ export default function MeetingDetailView({
   const [busy, setBusy] = useState<Busy>("");
   /** 刚复制的是哪一块 —— 转写和纪要各有一个复制按钮，别互相串。 */
   const [copied, setCopied] = useState<"" | "transcript" | "summary">("");
-  /** 是不是用户自己点的「停止」——决定失败该报错还是报「已中断」。 */
-  const cancelRef = useRef(false);
-  // 长转写要分块跑大模型，后端每完成一块就报一次进度。
-  const [summaryProgress, setSummaryProgress] = useState<{
-    stage: string;
-    current: number;
-    total: number;
-  } | null>(null);
-
-  useEffect(() => {
-    const subscription = listen<{
-      stage: string;
-      current: number;
-      total: number;
-    }>("summary-progress", (event) => {
-      setSummaryProgress(event.payload);
-    });
-    return () => {
-      subscription.then((unlisten) => unlisten());
-    };
-  }, []);
+  /** 历史版本数量：有归档才显示入口，避免空按钮占位。 */
+  const [versionCount, setVersionCount] = useState(0);
+  const [showVersions, setShowVersions] = useState(false);
 
   const load = useCallback(async () => {
     setError("");
@@ -91,6 +72,32 @@ export default function MeetingDetailView({
     setTab("transcript");
     load();
   }, [load]);
+
+  // 任务在后台完成（用户可能切走过再回来）→ 重新读一次磁盘，
+  // 否则页面还停着旧纪要。`historyVersion` 也会在别的会议完成时变，重读很便宜。
+  useEffect(() => {
+    if (session.historyVersion === 0) return;
+    load();
+    // eslint-disable-next-line react-hooks/exhaustive-deps
+  }, [session.historyVersion]);
+
+  // 版本数量随「重新生成 / 删除版本」变化；内容变了也重拉一次最省心。
+  useEffect(() => {
+    listSummaryVersions(directory)
+      .then((versions) => setVersionCount(versions.length))
+      .catch(() => setVersionCount(0));
+  }, [directory, session.historyVersion, detail?.summary_markdown]);
+
+  // 用户点了「停止」：任务结束时不报错，给一句中性提示。
+  useEffect(() => {
+    const finished = session.finishedTask;
+    if (!finished || finished.directory !== directory || !finished.cancelled) return;
+    setHint(
+      finished.kind === "summary"
+        ? "已中断：本次没有生成纪要，原有内容未改动"
+        : "已中断：本次没有重新转写，原有内容未改动",
+    );
+  }, [session.finishedTask, directory]);
 
   async function saveTitle() {
     if (!detail) return;
@@ -143,60 +150,23 @@ export default function MeetingDetailView({
   }
 
   async function retranscribe() {
-    setBusy("transcribe");
+    if (!detail) return;
     setError("");
     setHint("");
-    cancelRef.current = false;
-    try {
-      await transcribeMeeting(directory);
-      await load();
-      // 转写状态变了（未转写 → 有正文 / 未识别），侧栏得跟着刷新。
-      session.refreshHistory();
-    } catch (err) {
-      if (cancelRef.current) {
-        setHint("已中断：本次没有重新转写，原有内容未改动");
-      } else {
-        setError(String(err));
-      }
-    } finally {
-      cancelRef.current = false;
-      setBusy("");
-    }
+    // 任务登记在 Session 里：切页不会丢，失败也会由它统一弹窗。
+    await session.retranscribeMeeting(directory, detail.title);
   }
 
   async function summarize() {
-    setBusy("summary");
+    if (!detail) return;
     setError("");
     setHint("");
-    setSummaryProgress(null);
-    cancelRef.current = false;
-    try {
-      await generateSummary(directory);
-      await load();
-      // 生成纪要会改变 `has_summary`，但侧栏只在 historyVersion 变化时重拉列表 ——
-      // 不主动刷新的话，历史记录上那个「纪要」标签要等下次重启才出现。
-      session.refreshHistory();
-    } catch (err) {
-      if (cancelRef.current) {
-        setHint("已中断：本次没有生成纪要，原有内容未改动");
-      } else {
-        const message = String(err);
-        setError(message);
-        // 生成纪要是「点了按钮在等」的操作，失败必须弹出来 ——
-        // 只在页面顶部留一行红字，用户很容易以为「点完了但没反应」。
-        session.notify({ kind: "error", title: "生成纪要失败", message });
-      }
-    } finally {
-      cancelRef.current = false;
-      setBusy("");
-      setSummaryProgress(null);
-    }
+    await session.summarizeMeeting(directory, detail.title);
   }
 
   /** 中断正在跑的转写 / 纪要。 */
   async function cancelRunning() {
-    cancelRef.current = true;
-    await session.cancelJob();
+    await session.cancelDetailTask();
   }
 
   async function copyTranscript() {
@@ -264,30 +234,33 @@ export default function MeetingDetailView({
 
   // 转写和生成纪要都是「要等很久、又给不出百分比」的动作，必须在界面上说得足够显眼 ——
   // 之前只在 tab 后面挂一行小字，用户会以为卡死了。这里给它一个盖住内容区的遮罩。
-  const running =
-    busy === "transcribe"
+  /** 这场会议正在跑的任务；别的会议在跑时这里为 null，但按钮同样要禁用。 */
+  const activeTask = session.detailTask?.directory === directory ? session.detailTask : null;
+  const taskBusy = session.detailTask != null;
+
+  const running = activeTask
+    ? activeTask.kind === "transcribe"
       ? {
           title: "正在转写",
           detail:
-            "本地 FunASR 识别中，长录音可能要几分钟。可以切到别的页面，任务不会中断。",
+            "本地识别中，长录音可能要几分钟。可以切到别的页面，任务不会中断。",
           percent: null as number | null,
         }
-      : busy === "summary"
-        ? {
-            title: "正在生成会议纪要",
-            detail: summaryProgress
-              ? `${summaryProgress.stage}${
-                  summaryProgress.total > 1
-                    ? ` ${summaryProgress.current}/${summaryProgress.total}`
-                    : ""
-                } · 正在调用大模型`
-              : "正在调用大模型整理要点，请稍候",
-            percent:
-              summaryProgress && summaryProgress.total > 1
-                ? (summaryProgress.current / summaryProgress.total) * 100
-                : null,
-          }
-        : null;
+      : {
+          title: "正在生成会议纪要",
+          detail: activeTask.progress
+            ? `${activeTask.progress.stage}${
+                activeTask.progress.total > 1
+                  ? ` ${activeTask.progress.current}/${activeTask.progress.total}`
+                  : ""
+              } · 正在调用大模型`
+            : "正在调用大模型整理要点，请稍候",
+          percent:
+            activeTask.progress && activeTask.progress.total > 1
+              ? (activeTask.progress.current / activeTask.progress.total) * 100
+              : null,
+        }
+    : null;
 
   // 删除 / 改名 / 导出都是秒级操作，不值得为它们盖一层遮罩。
   const actionLabel =
@@ -299,10 +272,6 @@ export default function MeetingDetailView({
           ? "正在导出…"
           : "";
 
-  // 转写引擎与耗时：设置在「自动」时看不出跑在哪，这里给出这一场的真实结果。
-  const engineLine = detail.asr_backend
-    ? describeBackend(detail.asr_backend, detail.asr_device)
-    : "";
   const elapsedParts: string[] = [];
   if (detail.transcribe_secs != null) {
     elapsedParts.push(`转写 ${formatSeconds(detail.transcribe_secs)}`);
@@ -398,13 +367,6 @@ export default function MeetingDetailView({
                 </>
               )}
             </p>
-            {/* 设备名很长（`Vulkan · NVIDIA GeForce GTX 1060`），挤在 meta 行里
-                会被截成 `Vulkan · Intel(R` —— 单起一行，不截断。 */}
-            {engineLine && (
-              <p className="mt-1 text-xs text-slate-400">
-                引擎 <span className="text-slate-500">{engineLine}</span>
-              </p>
-            )}
           </div>
 
           <div className="flex shrink-0 gap-2">
@@ -484,19 +446,28 @@ export default function MeetingDetailView({
                 {copied === "summary" ? "已复制" : "复制纪要"}
               </button>
             )}
+            {tab === "summary" && versionCount > 0 && (
+              <button
+                onClick={() => setShowVersions(true)}
+                className="rounded-lg border border-slate-200 px-3 py-1.5 text-xs text-slate-600 transition-colors hover:bg-slate-50"
+              >
+                历史版本 {versionCount}
+              </button>
+            )}
             {tab === "transcript" ? (
               <button
                 onClick={retranscribe}
-                disabled={busy === "transcribe"}
+                disabled={taskBusy}
+                title={taskBusy && activeTask?.kind !== "transcribe" ? "另一场会议的任务正在执行" : undefined}
                 className="flex items-center gap-1.5 rounded-lg bg-indigo-600 px-3 py-1.5 text-xs font-medium text-white transition-colors hover:bg-indigo-700 disabled:cursor-not-allowed disabled:bg-slate-300"
               >
-                {busy === "transcribe" && <Spinner />}
-                {busy === "transcribe" ? "转写中…" : "重新转写"}
+                {activeTask?.kind === "transcribe" && <Spinner />}
+                {activeTask?.kind === "transcribe" ? "转写中…" : "重新转写"}
               </button>
             ) : (
               <button
                 onClick={summarize}
-                disabled={busy === "summary" || detail.segments.length === 0}
+                disabled={taskBusy || detail.segments.length === 0}
                 title={
                   detail.segments.length === 0
                     ? detail.transcribed
@@ -506,8 +477,8 @@ export default function MeetingDetailView({
                 }
                 className="flex items-center gap-1.5 rounded-lg bg-indigo-600 px-3 py-1.5 text-xs font-medium text-white transition-colors hover:bg-indigo-700 disabled:cursor-not-allowed disabled:bg-slate-300"
               >
-                {busy === "summary" && <Spinner />}
-                {busy === "summary"
+                {activeTask?.kind === "summary" && <Spinner />}
+                {activeTask?.kind === "summary"
                   ? "生成中…"
                   : detail.summary_markdown.trim()
                     ? "重新生成"
@@ -543,14 +514,14 @@ export default function MeetingDetailView({
                 hint="转写已经执行完了，只是没有识别出任何内容。可能是录音里没有语音，或音量太低。"
                 actionLabel="重新转写"
                 onAction={retranscribe}
-                disabled={busy === "transcribe"}
+                disabled={taskBusy}
               />
             ) : (
               <EmptyState
                 text="这场会议还没有转写结果"
                 actionLabel="重新转写"
                 onAction={retranscribe}
-                disabled={busy === "transcribe"}
+                disabled={taskBusy}
               />
             )
           ) : detail.summary_markdown.trim() ? (
@@ -565,11 +536,23 @@ export default function MeetingDetailView({
               hint="会调用你在「设置」里配置的大模型端点，把转写整理成结论 / 待办 / 待确认"
               actionLabel="生成纪要"
               onAction={summarize}
-              disabled={busy === "summary" || detail.segments.length === 0}
+              disabled={taskBusy || detail.segments.length === 0}
               disabledHint="先转写才能生成纪要"
             />
           )}
         </div>
+
+        {showVersions && detail && (
+          <SummaryVersionsDialog
+            directory={directory}
+            title={detail.title}
+            currentSummary={detail.summary_markdown}
+            onClose={() => setShowVersions(false)}
+            onChanged={async () => {
+              await load();
+            }}
+          />
+        )}
 
         {/* 生成中：盖住内容区，说清楚「在做什么、还要多久」 */}
         {running && (

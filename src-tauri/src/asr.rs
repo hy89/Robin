@@ -21,10 +21,7 @@ use std::{
     time::Instant,
 };
 
-use sherpa_onnx::{
-    OfflineQwen3ASRModelConfig, OfflineRecognizer, OfflineRecognizerConfig,
-    OfflineSenseVoiceModelConfig,
-};
+use sherpa_onnx::{OfflineRecognizer, OfflineRecognizerConfig, OfflineSenseVoiceModelConfig};
 
 use crate::logging;
 
@@ -46,31 +43,6 @@ pub struct Transcript {
     pub segments: Vec<Segment>,
     /// 最后一段的结束时间（秒），用于估算音频时长；无段落时为 None。
     pub duration_secs: Option<f64>,
-}
-
-/// 识别引擎。默认 SenseVoice（随包，52 秒转完 22 分钟会议）；
-/// Qwen3 需要用户显式下载模型，速度慢约 18 倍，但产品名与标点更准。
-#[derive(Debug, Clone, Copy, PartialEq, Eq)]
-pub enum Engine {
-    SenseVoice,
-    Qwen3,
-}
-
-impl Engine {
-    pub fn label(&self) -> &'static str {
-        match self {
-            Engine::SenseVoice => "SenseVoice",
-            Engine::Qwen3 => "Qwen3-ASR",
-        }
-    }
-
-    /// 配置里存的值；不认识的一律当默认引擎。
-    pub fn from_slug(slug: &str) -> Engine {
-        match slug {
-            "qwen3" => Engine::Qwen3,
-            _ => Engine::SenseVoice,
-        }
-    }
 }
 
 /// 实际跑推理的设备。
@@ -146,10 +118,8 @@ pub struct AsrRunner {
     pub model: PathBuf,
     /// `tokens.txt`。
     pub tokens: PathBuf,
-    /// 用哪个引擎识别。
-    pub engine: Engine,
-    /// Qwen3 模型目录（`models/qwen3/`）；只有 engine 为 Qwen3 时才用到。
-    pub qwen3_dir: PathBuf,
+    /// 请求的转写线程数（`0` = 自动）。真正用几线程还要按核数夹紧，见 [`threads`]。
+    pub threads: u32,
 }
 
 impl AsrRunner {
@@ -221,31 +191,19 @@ impl AsrRunner {
                 bail!("{label}不存在：{}", path.display());
             }
         }
-        match self.engine {
-            Engine::SenseVoice => {
-                for (label, path) in [("ASR 模型", &self.model), ("词表", &self.tokens)] {
-                    if !path.is_file() {
-                        bail!("{label}不存在：{}", path.display());
-                    }
-                }
-                // 只认 ONNX。旧版本留下的是 `.gguf`（llama.cpp 用的），
-                // 把 GGUF 喂给 onnxruntime 不是报错而是**整进程 abort**，
-                // 所以这里用扩展名提前拦住，给一句人话而不是闪退。
-                if self.model.extension().and_then(|e| e.to_str()) != Some("onnx") {
-                    bail!(
-                        "ASR 模型格式不对：{} —— 需要 .onnx（SenseVoice int8），请重新安装",
-                        self.model.display()
-                    );
-                }
+        for (label, path) in [("ASR 模型", &self.model), ("词表", &self.tokens)] {
+            if !path.is_file() {
+                bail!("{label}不存在：{}", path.display());
             }
-            Engine::Qwen3 => {
-                if !self.qwen3_dir.is_dir() {
-                    bail!(
-                        "Qwen3 模型还没下载：{}（在设置里选择「准确」模式会自动下载）",
-                        self.qwen3_dir.display()
-                    );
-                }
-            }
+        }
+        // 只认 ONNX。旧版本留下的是 `.gguf`（llama.cpp 用的），
+        // 把 GGUF 喂给 onnxruntime 不是报错而是**整进程 abort**，
+        // 所以这里用扩展名提前拦住，给一句人话而不是闪退。
+        if self.model.extension().and_then(|e| e.to_str()) != Some("onnx") {
+            bail!(
+                "ASR 模型格式不对：{} —— 需要 .onnx（SenseVoice int8），请重新安装",
+                self.model.display()
+            );
         }
         Ok(())
     }
@@ -289,53 +247,49 @@ impl AsrRunner {
 
     fn build_recognizer(&self) -> Result<OfflineRecognizer> {
         let mut config = OfflineRecognizerConfig::default();
-        config.model_config.num_threads = threads();
+        config.model_config.sense_voice = OfflineSenseVoiceModelConfig {
+            model: Some(self.model.to_string_lossy().into_owned()),
+            language: Some("zh".into()),
+            use_itn: true,
+        };
+        config.model_config.tokens = Some(self.tokens.to_string_lossy().into_owned());
+        config.model_config.num_threads = threads(self.threads);
         config.model_config.provider = Some(Backend::Cpu.provider().into());
 
-        match self.engine {
-            Engine::SenseVoice => {
-                config.model_config.sense_voice = OfflineSenseVoiceModelConfig {
-                    model: Some(self.model.to_string_lossy().into_owned()),
-                    language: Some("zh".into()),
-                    use_itn: true,
-                };
-                config.model_config.tokens = Some(self.tokens.to_string_lossy().into_owned());
-            }
-            Engine::Qwen3 => {
-                config.model_config.qwen3_asr = OfflineQwen3ASRModelConfig {
-                    conv_frontend: Some(join(&self.qwen3_dir, "conv_frontend.onnx")),
-                    encoder: Some(join(&self.qwen3_dir, "encoder.int8.onnx")),
-                    decoder: Some(join(&self.qwen3_dir, "decoder.int8.onnx")),
-                    tokenizer: Some(join(&self.qwen3_dir, "tokenizer")),
-                    ..Default::default()
-                };
-            }
-        }
-
         let started = Instant::now();
-        let recognizer = OfflineRecognizer::create(&config)
-            .with_context(|| format!("加载 {} 模型失败", self.engine.label()))?;
+        let recognizer = OfflineRecognizer::create(&config).context("加载 SenseVoice 模型失败")?;
         logging::info(format!(
-            "{} 加载完成，耗时 {:.2}s（{} 线程）",
-            self.engine.label(),
+            "SenseVoice 加载完成，耗时 {:.2}s（{} 线程，请求 {}）",
             started.elapsed().as_secs_f32(),
-            config.model_config.num_threads
+            config.model_config.num_threads,
+            self.threads
         ));
         Ok(recognizer)
     }
 }
 
-/// 子路径转成 sherpa 要的 `String`。日志与错误里都用斜杠统一。
-fn join(dir: &Path, name: &str) -> String {
-    dir.join(name).to_string_lossy().replace('\\', "/")
-}
-
-/// 解码线程数。留出两个核给界面与音频采集，避免转写把机器压死。
-fn threads() -> i32 {
+/// 解码线程数：用户的选择 → 本机真正能用的线程数。
+///
+/// 三条约束缺一不可：
+///
+/// - **留两个核给界面**：转写期间窗口还要画进度、录音还要写盘，全占满会让界面卡住；
+/// - **不能超过核数**：2 核机器上填 4 线程不会更快，只会多出上下文切换（4 个线程
+///   争 2 个执行单元），所以夹到 `核数 - 2`；
+/// - **封顶 16**：SenseVoice 是小模型，再多线程没有收益（实测 4 → 16 线程只快 7%）。
+///
+/// `requested = 0` 表示「自动」，也就是用满允许的上限。
+fn threads(requested: u32) -> i32 {
     let total = std::thread::available_parallelism()
         .map(|n| n.get())
         .unwrap_or(4);
-    total.saturating_sub(2).clamp(1, 16) as i32
+    resolve_threads(requested, total)
+}
+
+/// [`threads`] 的纯函数版本，方便测试各种核数。
+fn resolve_threads(requested: u32, total: usize) -> i32 {
+    let room = total.saturating_sub(2).max(1) as u32;
+    let wanted = if requested == 0 { room } else { requested };
+    wanted.min(room).clamp(1, 16) as i32
 }
 
 /// 解析 fsmn-vad 的输出：每行 `起始毫秒 结束毫秒`，其余行（如 `[vad] 190 segments`）忽略。
@@ -521,6 +475,22 @@ mod tests {
         assert!(transcript.segments.is_empty());
         assert_eq!(transcript.duration_secs, None);
         assert!(transcript.markdown.is_empty());
+    }
+
+    /// 线程数三重夹紧：用户值 → 核数留两个 → 封顶 16。
+    #[test]
+    fn thread_count_is_clamped_to_the_machine() {
+        // 20 核：请求 4 就是 4；请求 16 仍是 16；自动 = 18 但封顶 16
+        assert_eq!(resolve_threads(4, 20), 4);
+        assert_eq!(resolve_threads(16, 20), 16);
+        assert_eq!(resolve_threads(0, 20), 16);
+        // 8 核：请求 8 会被压到 6（留两个给界面）
+        assert_eq!(resolve_threads(8, 8), 6);
+        // 2 核：所有档位都压到 1，避免把机器占死
+        assert_eq!(resolve_threads(4, 2), 1);
+        assert_eq!(resolve_threads(0, 2), 1);
+        // 至少 1 线程，不能是 0
+        assert_eq!(resolve_threads(1, 1), 1);
     }
 
     /// 后端 slug 要能双向转换，未知值返回 None。

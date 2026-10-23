@@ -2,10 +2,10 @@
 
 > **给在本仓库根目录下新开的会话读的。**
 > 先读这一份，就能知道做到哪了、还剩什么、有哪些坑不能再踩。
-> 最后更新：**2026-10-21**（第 4a0c907 轮之后：**转写整体换成 sherpa-onnx 进程内解码**
-> + 可选 Qwen3「准确」模式、打包合并成**单一 CPU 版**（825 MB → 252 MB）、
-> 以及**在 GTX 1060 上把 CUDA 这条路实测走完并否掉**（结论见
-> [`docs/CUDA实测记录.md`](docs/CUDA实测记录.md)，代码里已无任何 GPU 后端））
+> 最后更新：**2026-10-22**（**转写整体换成 sherpa-onnx 进程内解码**、打包合并成
+> **单一 CPU 版**（825 MB → 252 MB）、**在 GTX 1060 上把 CUDA 实测否掉**，
+> 以及在 10-22 **把 Qwen3「准确」模式整体删除** —— 只剩 SenseVoice 一条路。
+> CUDA 结论见 [`docs/CUDA实测记录.md`](docs/CUDA实测记录.md)，代码里已无任何 GPU 后端与引擎选择）
 >
 > 本文件**不写本机绝对路径** —— 仓库会被拷到别的机器上开发。
 > 凡是外部依赖，一律给获取方式（仓库地址 / 下载页），不给本地位置。
@@ -20,7 +20,8 @@
 
 ASR 用 **sherpa-onnx 1.13.8（进程内解码）+ SenseVoice int8 ONNX**，随包分发，运行期不需要 Python。
 切分仍用 FunASR 的 `llama-funasr-vad.exe`（只出边界，1.5 MB）。
-另有可选的 **Qwen3-ASR 0.6B**「准确」模式，模型不随包、用户点了才下载（约 987 MB）。
+**没有第二个引擎。** Qwen3-ASR 曾作为「准确」模式接过一版，因太慢（22.7 分钟会议 6.2 分钟）
++ 模型 987 MB + 显卡更慢，2026-10-22 整体删除。
 
 ---
 
@@ -38,8 +39,7 @@ ASR 用 **sherpa-onnx 1.13.8（进程内解码）+ SenseVoice int8 ONNX**，随�
 | **SenseVoice 模型（int8 ONNX + 词表）** | <https://huggingface.co/csukuangfj/sherpa-onnx-sense-voice-zh-en-ja-ko-yue-2024-07-17>（`model.int8.onnx` + `tokens.txt`） |
 | **VAD 可执行文件** | <https://github.com/modelscope/FunASR/releases>，标签 `runtime-llamacpp-v0.2.6`，Windows **AVX2** 包里的 `llama-funasr-vad.exe` |
 | **fsmn-vad 模型** | 同上（`download-funasr-model.sh vad`），或 <https://huggingface.co/FunAudioLLM/fsmn-vad-GGUF> |
-| **Qwen3-ASR 模型（不随包，用户点下载）** | <https://huggingface.co/csukuangfj2/sherpa-onnx-qwen3-asr-0.6B-int8-2026-03-25>（国内可直接把域名换成 `hf-mirror.com`） |
-| **ASR 引擎与模型（本地）** | 放在本仓库的 `vendor/`（不入库，约 1.1 GB），见 §5.2 |
+| **ASR 引擎与模型（本地）** | 放在本仓库的 `vendor/`（不入库，约 260 MB），见 §5.2 |
 
 > 参考 meetily 时**直接去它的仓库看**，本仓库不含它的副本。
 > 项目**不依赖任何仓库外的目录**：代码全在 `src/` `src-tauri/` `scripts/`，大文件在 `vendor/`。
@@ -64,7 +64,7 @@ ASR 用 **sherpa-onnx 1.13.8（进程内解码）+ SenseVoice int8 ONNX**，随�
 | **M5 macOS 支持** | ⛔ **未做**（见 §6） |
 | ~~CUDA / Vulkan / 通用变体~~ | ❌ **已废弃并删除**（2026-10-21）：实测 GPU 全面更慢，代码里已无 GPU 后端，见 [`docs/CUDA实测记录.md`](docs/CUDA实测记录.md) |
 | **路径全 ASCII** | ✅ 安装包 `productName` 是 `Robin`（安装目录不含中文）；会议目录默认落在**安装目录下的 `Meetings`** |
-| **耗时 + 实际后端可追溯** | ✅ `metadata.json` 记 `transcribe_secs` / `summary_secs` / `asr_backend` / `asr_device`；详情页与导出都显示（现在 `asr_backend` 恒为 `CPU`） |
+| **耗时可追溯** | ✅ `metadata.json` 记 `transcribe_secs` / `summary_secs`（以及恒为 `CPU` 的 `asr_backend`）；详情页与导出只显示耗时，不再写引擎 |
 | **生成中的明显样式** | ✅ 详情页转写/纪要改成盖住内容区的遮罩（大 spinner + 进度条），不再是 tab 后面一行小字 |
 | **导入模式自动纪要** | ✅ 修掉（导入流程压根没调 `generateSummary`，见 §4.9） |
 | **运行日志 + 失败弹窗** | ✅ `logs/robin-YYYY-MM-DD.log`，按天轮转保留 7 天；纪要失败弹窗（见 §4.11、`docs/TODO.md` 第 1 条） |
@@ -76,15 +76,15 @@ ASR 用 **sherpa-onnx 1.13.8（进程内解码）+ SenseVoice int8 ONNX**，随�
 | **导出 DOCX** | ✅ `export.rs`：按目标路径扩展名分流，Markdown 与 Word 内容逐节对应（见 §4.19） |
 | **输出上限可配** | ✅ 分段提取原来写死 1024 → 做成 `summary_max_tokens`（默认 8192）；单段失败不再拖垮整份（见 §4.20） |
 | **转写运行时换 sherpa-onnx** | ✅ 4a0c907：进程内解码 SenseVoice int8 + 语言固定 `zh`；打包四变体合并成一个 CPU 版（见 §7） |
-| **Qwen3「准确」模式** | ✅ 设置页两个模式（快速/准确），模型按需下载（断点续传 + hf-mirror 备用源）；6.6× 慢、标点更准 |
+| ~~Qwen3「准确」模式~~ | ❌ 2026-10-22 删除：慢 7 倍、模型 987 MB、CUDA 更慢，收益不成立 |
 | **旧 config 闪退修复** | ✅ 四个 ASR 路径改成无条件重算，见 §4.21 |
 
 **当前质量基线**（2026-10-21 在本机 **Rust 1.99** 上实测）：
 
-- `cargo test --lib` → **138 passed / 0 failed**（0.8s）
+- `cargo test --lib` → **145 passed / 0 failed**（0.5s）
 - `npx tsc --noEmit` → 无错 ✅
 - `npm run build` → 通过（JS 293.9 KB / CSS 26.6 KB）✅
-- 转写真机实测（180 s 音频 / 40 段）：SenseVoice CPU **9.3~10.6 s**；Qwen3 CPU 61~86 s
+- 转写真机实测（180 s 音频 / 40 段）：SenseVoice CPU **9.3~10.6 s**；22.7 分钟会议 52 s
 - ⚠️ **GUI 手动走一遍没做**（录音 → 转写 → 生成中遮罩 → 耗时显示）：代码层过了测试与 tsc，但没人实际点过
   —— 换机器接手时第一件事就是手动点一遍
 
@@ -98,17 +98,15 @@ ASR 用 **sherpa-onnx 1.13.8（进程内解码）+ SenseVoice int8 ONNX**，随�
 1. **M5：macOS 支持**（打包 + 系统音频方案 + 图标/品牌）—— 见 §6，这是最大的一块。
 2. ~~CUDA 变体~~：**已实测否掉**（GTX 1060 上 CUDA 比 CPU 慢 1.9~2.4 倍），
    结论与复现步骤全在 [`docs/CUDA实测记录.md`](docs/CUDA实测记录.md)。**不要重开这个题。**
-3. **ASR 引擎插件化**：引擎目前是**编译期写死**的（SenseVoice 走的 sherpa C API 分支写死在
-   `asr.rs::build_recognizer` 里），换模型要改代码重打包。
-   Qwen3-ASR 已经作为第二种引擎接进来了（同一个 recognizer，换模型配置），但**不是插件**。
-   剩下的候选（MiMo v2.5 ASR 等）对比没做，见 `docs/TODO.md` 第 2 条 —— 那条明确写了「先别动手」。
-4. **两段式精修**（SenseVoice 出全稿 + 只把中英混说多的段交给 Qwen3）：**没做，但性价比最高**。
-   实测 Qwen3 慢 6.6×，而 40 段里真正需要精修的通常不到 1/4，做出来大概是「准确模式的标点 +
-   快速模式的速度」。要做就做成设置里的第三个模式。
+3. **ASR 引擎插件化**：引擎是**编译期写死**的（SenseVoice 的 sherpa C API 分支在
+   `asr.rs::build_recognizer` 里），换模型要改代码重打包。候选（MiMo v2.5 ASR 等）对比没做，
+   见 `docs/TODO.md` 第 2 条 —— 那条明确写了「先别动手」。
+4. ~~两段式精修~~：**已关闭**（Qwen3 整体删除，见 `docs/TODO.md` 第 18 条）。
 5. **说话人分离**：没做。（导出已经支持 Markdown 与 Word，PDF 不做。）
 
 已经交付、别再当成待办的：GUI 端到端验证（用户实机跑过很多轮：录音 / 导入 / 中断 / 导出都点过）、
-Markdown 与 Word 导出、sherpa-onnx 迁移、Qwen3 准确模式。
+Markdown 与 Word 导出、sherpa-onnx 迁移、**详情页后台任务跨页可见**、
+**纪要历史版本（`summaries/`）**。
 
 ---
 
@@ -321,11 +319,14 @@ FunASR **只认 wav / mp3 / flac**。用户手上常是改过后缀的 MP4 容�
 手敲 cargo 省下的两分钟，会以「界面改动完全不生效」的形式还回来（今天真踩了）。
 日常用 `npm run build:exe`，它把 `npm run build` 串在前面。
 
-### 4.23 ASR 线程数：别想着靠加线程提速
+### 4.23 ASR 线程数：默认 4，设置里四档
 
-`sherpa-onnx` 的 `num_threads` 现在是 `核数-2`（上限 16）。实测在 i5-8400（6 核 6 线程）上
-6 线程比 4 线程**慢三成**（97~119 s vs 76~86 s）—— 单 token 自回归是内存带宽受限，
-线程多了只是抢带宽、扰缓存。数据在 `docs/CUDA实测记录.md` §5。
+`num_threads` 默认 **4**，设置页可选 2 / 4 / 8 / 自动。三层夹紧在 `asr.rs::resolve_threads`：
+用户值 → 不超过「核数 - 2」→ 封顶 16 → 至少 1。所以 2 核机器上填 4 也会变成 1。
+
+实测（22.7 分钟会议，20 逻辑核）：4 线程 48.8 s / 16 线程 45.4 s，只差 7%，
+CPU 从约 14 核降到 4 核。Qwen3 时代「6 线程比 4 线程慢三成」的数据在
+`docs/CUDA实测记录.md` §5，那个引擎已经删了。
 
 ---
 
@@ -422,12 +423,12 @@ cd src-tauri
 cargo run --example record_probe  -- [--system] [--expect-tone]   # 真开设备录一段，校验 WAV 规格/时长/混音
 cargo run --example history_probe -- <存储目录> [db路径] [关键词]  # 扫描→建索引→搜索
 cargo run --example decode_probe  -- <音频文件> [out.wav]          # 打印识别到的容器 + 解码结果/错误
-cargo run --example asr_probe     -- <资源目录> <音频文件> [引擎]   # 打印耗时与首段；引擎默认 sensevoice，可传 qwen3
+cargo run --example asr_probe     -- <资源目录> <音频文件>          # 打印耗时与首段
 ```
 
 `history_probe` 传 db 路径时可以指向一个**副本**，用来安全地验证 schema 迁移。
 `asr_probe` 的资源目录要指向一个**扁平目录**：`llama-funasr-vad.exe` + `models/{sensevoice-int8.onnx,
-sensevoice-tokens.txt, fsmn-vad.gguf}` + 两个 DLL（`models/qwen3/` 存在时还能测「准确」模式）。
+sensevoice-tokens.txt, fsmn-vad.gguf}` + 两个 DLL。
 取 `src-tauri/target/release` 不行 —— 那里模型在 `resources/` 下、exe 在 `binaries/` 下，没摆平。
 最省事的做法是直接把 `release/Robin/` 那个绿色版目录指过来。
 期望输出：`实际使用：CPU`。
@@ -519,9 +520,8 @@ sherpa-onnx 的发布页同时提供 `macos-arm64` 与 `macos-x64` 的 shared �
 [`docs/CUDA实测记录.md`](docs/CUDA实测记录.md)：GTX 1060 上 CUDA 比 CPU 慢 1.9~2.4 倍，
 不是架构不支持，是这类负载（int8 + batch=1 + 30 秒小段）本身不适合小显存 Pascal 卡。
 
-**可选 Qwen3「准确」模式的模型不进安装包**：987 MB，用户第一次选「准确」时才下到
-`<安装目录>/models/qwen3/`。卸载时 NSIS 只做非递归 `RMDir`，`models/` 里有子目录所以会保留，
-重装不用重下。
+**包里只有 SenseVoice**：模型随包，安装完即可用；没有按需下载的第二个模型，
+`models/` 下只有 `sensevoice-int8.onnx`、`sensevoice-tokens.txt`、`fsmn-vad.gguf`。
 
 
 ### 7.4 安装路径必须全 ASCII
@@ -544,12 +544,12 @@ Tauri 的 NSIS 配置里**没有** `installDir` 字段（可选项只有 `templa
 | 文件 | 职责 |
 |---|---|
 | `lib.rs` | Tauri 命令 + 事件接线（所有 `#[tauri::command]`） |
-| `asr.rs` | **VAD 切分（`llama-funasr-vad.exe` 子进程）+ sherpa-onnx 进程内解码**；两种引擎（SenseVoice / Qwen3）共用一套 recognizer 配置；返回 `RunInfo`（后端 / 设备 / 耗时）。`Backend` 只有 `Cpu` |
-| `model_download.rs` | Qwen3 模型下载：按文件 `Range` 续传、HF → hf-mirror 双源、只校验大小；模型装在 `<安装目录>/models/qwen3/` |
+| `asr.rs` | **VAD 切分（`llama-funasr-vad.exe` 子进程）+ sherpa-onnx 进程内解码 SenseVoice int8**；返回 `RunInfo`（后端 / 设备 / 耗时）。`Backend` 只有 `Cpu` |
+| `jobs.rs` | 后台任务登记：同一时间只允许一个「重新转写 / 生成纪要」，`Guard` 出作用域自动清位；`manual` 区分详情页手动任务与录音流水线 |
 | `audio.rs` | **容器魔数识别 + MP4/M4A 解码成 WAV**（含 HE-AAC 降级） |
 | `recorder.rs` | 麦克风 + 系统声音采集，增量落 WAV |
 | `mix.rs` | 离线混音（低通 + 重采样 + 软限幅） |
-| `history.rs` | 会议目录清单 + SQLite 索引 + reconcile + 导出；清单里记耗时与实际后端 |
+| `history.rs` | 会议目录清单 + SQLite 索引 + reconcile + 导出；纪要重新生成时把旧稿归档到 `summaries/`，并提供版本列表 / 读取 / 删除 |
 | `session.rs` | 会议目录创建 / 命名 |
 | `config.rs` | 单个 JSON 配置 + 资源路径注入；默认会议目录 = `exe_dir()/Meetings` |
 | `summary.rs` | 大模型纪要（map-reduce + 进度 + **用户可自定义的提示词**） |
@@ -559,14 +559,15 @@ Tauri 的 NSIS 配置里**没有** `installDir` 字段（可选项只有 `templa
 | 文件 | 职责 |
 |---|---|
 | `App.tsx` | 三种视图：`record` / `settings` / `meeting` |
-| `lib/session.tsx` | **长任务提升到 App 级**（切页不中断转写/纪要） |
+| `lib/session.tsx` | **长任务提升到 App 级**（切页不中断转写/纪要）；录音流水线用 `phase`，详情页手动任务用 `detailTask` + `job-started` / `job-finished` |
 | `lib/api.ts` / `lib/types.ts` | 命令封装 / 类型 |
-| `lib/asr.ts` | 转写结果的展示文案（`describeBackend()` / `totalSecs()`）。后端选择器已删，只有「快速 / 准确」两个识别模式 |
+| `lib/asr.ts` | 转写结果的展示文案（`describeBackend()` / `totalSecs()`）。没有引擎选择器 |
 | `lib/format.ts` | 时长 / 秒数格式化（含 `formatSeconds()`，与后端 `format_secs` 对齐） |
 | `components/Sidebar.tsx` | 会议列表 + 搜索 + 任务状态条 |
 | `components/RecordView.tsx` | 录音 UI（电平条 / 计时 / 暂停继续 / 停止） |
 | `components/MeetingDetailView.tsx` | 会议详情：转写 tab + 纪要 tab、改名、导出、删除 |
-| `components/SettingsView.tsx` | 设置（大模型 / 语音识别 / 录音设备） |
+| `components/SettingsView.tsx` | 设置（大模型 / 录音设备 / 数据与日志） |
+| `components/SummaryVersionsDialog.tsx` | 纪要历史版本：查看 / 复制 / 导出 Markdown·Word / 删除 |
 
 ### 数据模型（**重要设计前提**）
 

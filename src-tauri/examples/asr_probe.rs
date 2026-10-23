@@ -21,17 +21,13 @@ fn main() {
     let dir = PathBuf::from(dir);
     config::set_resource_dir(dir.clone());
 
-    // 第三个参数可以指定引擎（sensevoice / qwen3），默认 SenseVoice。
-    let engine = robin_lib::asr::Engine::from_slug(
-        &args.next().unwrap_or_else(|| "sensevoice".to_string()),
-    );
     let runner = AsrRunner {
         vad_exe: dir.join("llama-funasr-vad.exe"),
         vad: dir.join("models/fsmn-vad.gguf"),
         model: dir.join("models/sensevoice-int8.onnx"),
         tokens: dir.join("models/sensevoice-tokens.txt"),
-        engine,
-        qwen3_dir: dir.join("models/qwen3"),
+        // 探针只是一个对照工具，用默认的 4 线程即可。
+        threads: 4,
     };
 
     match runner.transcribe(&PathBuf::from(audio)) {

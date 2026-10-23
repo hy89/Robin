@@ -21,6 +21,9 @@ static DB_PATH: OnceLock<PathBuf> = OnceLock::new();
 const MANIFEST_FILE: &str = "metadata.json";
 const TRANSCRIPT_FILE: &str = "transcript.md";
 const SUMMARY_FILE: &str = "summary.md";
+/// 旧纪要的归档目录（会议目录内）。`summary.md` 始终是「当前版本」，
+/// 重新生成时把上一版挪到这里，用户可以在详情页里回看 / 导出。
+const SUMMARIES_DIR: &str = "summaries";
 /// M2 时期录完的音频文件名（那时还没有清单）。
 const LEGACY_AUDIO_FILE: &str = "recording.wav";
 /// 列表里预览用的正文字数。
@@ -539,6 +542,9 @@ pub fn persist_transcript(
 /// 顺序和 `persist_transcript` 同理：索引看到 `updated_at` 变了才去重读文件。
 /// 只覆盖 `summary_secs`，转写那几项保持原样 —— 重新生成纪要不该抹掉转写记录。
 pub fn write_summary(directory: &Path, markdown: &str, summary_secs: Option<f64>) -> Result<()> {
+    // 先归档上一版再覆盖。归档失败要**中断**：宁可这次生成报错，
+    // 也不能在用户不知情的情况下把唯一一份旧纪要冲掉。
+    archive_current_summary(directory)?;
     // 落盘前统一去掉首尾空白：模型经常在正文前带两三个空行，
     // 详情页是 `<pre>`，会原样显示成「纪要没顶格」。
     std::fs::write(directory.join(SUMMARY_FILE), markdown.trim())
@@ -550,6 +556,137 @@ pub fn write_summary(directory: &Path, markdown: &str, summary_secs: Option<f64>
         manifest.summary_secs = Some(seconds);
     }
     write_manifest(directory, &manifest)
+}
+
+/// 一个历史纪要版本。文件始终在会议目录的 `summaries/` 下。
+#[derive(Debug, Clone, Serialize)]
+pub struct SummaryVersion {
+    /// 文件名（相对 `summaries/`），例如 `2026-10-22 10-31-05.md`。
+    pub file: String,
+    /// 归档时间，给界面显示用（来自文件名）。
+    pub created_at: String,
+    /// 正文字符数（去首尾空白）。
+    pub chars: usize,
+}
+
+/// 把当前 `summary.md` 挪进 `summaries/`。
+///
+/// 文件名用文件的**修改时间**（也就是那一版写下去的时刻），而不是「现在」——
+/// 否则用户半年后重新生成，旧版本会被标成今天。同一秒内的第二次归档加 `-2`。
+fn archive_current_summary(directory: &Path) -> Result<()> {
+    let current = directory.join(SUMMARY_FILE);
+    let Ok(text) = std::fs::read_to_string(&current) else {
+        // 没有旧纪要（第一次生成），什么都不用做。
+        return Ok(());
+    };
+    if text.trim().is_empty() {
+        return Ok(());
+    }
+
+    let folder = directory.join(SUMMARIES_DIR);
+    std::fs::create_dir_all(&folder)
+        .with_context(|| format!("创建纪要归档目录失败：{}", folder.display()))?;
+
+    let written_at = std::fs::metadata(&current)
+        .and_then(|meta| meta.modified())
+        .map(DateTime::<Local>::from)
+        .unwrap_or_else(|_| Local::now());
+    let base = written_at.format("%Y-%m-%d %H-%M-%S").to_string();
+
+    let mut name = format!("{base}.md");
+    let mut suffix = 2;
+    while folder.join(&name).exists() {
+        name = format!("{base}-{suffix}.md");
+        suffix += 1;
+    }
+
+    std::fs::rename(&current, folder.join(&name))
+        .with_context(|| format!("归档旧纪要失败：{}", current.display()))?;
+    Ok(())
+}
+
+/// 列出历史版本，最新的在前。空文件不算版本。
+pub fn list_summary_versions(directory: &Path) -> Result<Vec<SummaryVersion>> {
+    let folder = directory.join(SUMMARIES_DIR);
+    let Ok(entries) = std::fs::read_dir(&folder) else {
+        return Ok(Vec::new());
+    };
+
+    let mut versions = Vec::new();
+    for entry in entries.flatten() {
+        let path = entry.path();
+        let is_markdown = path
+            .extension()
+            .and_then(|ext| ext.to_str())
+            .is_some_and(|ext| ext.eq_ignore_ascii_case("md"));
+        if !is_markdown {
+            continue;
+        }
+        let Some(name) = path.file_name().map(|name| name.to_string_lossy().to_string()) else {
+            continue;
+        };
+        let chars = std::fs::read_to_string(&path)
+            .map(|text| text.trim().chars().count())
+            .unwrap_or(0);
+        // 空文件不算一版：用户可能手工清空过，列出来只会让人以为还有内容。
+        if chars == 0 {
+            continue;
+        }
+        versions.push(SummaryVersion {
+            created_at: version_time(&name),
+            file: name,
+            chars,
+        });
+    }
+
+    // 时间倒序；同一秒的 `-2` / `-3` 排在基础名之前（文件名更长）。
+    versions.sort_by(|a, b| (&b.created_at, &b.file).cmp(&(&a.created_at, &a.file)));
+    Ok(versions)
+}
+
+/// 读某一版历史纪要的正文。
+pub fn read_summary_version(directory: &Path, file: &str) -> Result<String> {
+    let path = version_path(directory, file)?;
+    std::fs::read_to_string(&path)
+        .with_context(|| format!("读取历史纪要失败：{}", path.display()))
+}
+
+/// 删掉某一版历史纪要（不动当前 `summary.md`）。
+pub fn delete_summary_version(directory: &Path, file: &str) -> Result<()> {
+    let path = version_path(directory, file)?;
+    std::fs::remove_file(&path)
+        .with_context(|| format!("删除历史纪要失败：{}", path.display()))
+}
+
+/// 校验版本文件名并拼出真实路径。
+///
+/// 文件名来自前端，必须挡住 `..` 与路径分隔符 —— 否则一个 `../../metadata.json`
+/// 就能把「查看历史版本」变成任意文件读取。
+fn version_path(directory: &Path, file: &str) -> Result<PathBuf> {
+    let valid = !file.is_empty()
+        && !file.contains('/')
+        && !file.contains('\\')
+        && !file.contains("..")
+        && file.to_ascii_lowercase().ends_with(".md");
+    if !valid {
+        return Err(anyhow!("非法的纪要版本名：{file}"));
+    }
+    let path = directory.join(SUMMARIES_DIR).join(file);
+    if !path.is_file() {
+        return Err(anyhow!("历史纪要不存在：{file}"));
+    }
+    Ok(path)
+}
+
+/// `2026-10-22 10-31-05.md` → `2026-10-22 10:31:05`。
+fn version_time(file: &str) -> String {
+    let stem = file.trim_end_matches(".md");
+    // 去掉同名冲突后缀 `-2`、`-3`：时间部分固定 19 个字符。
+    let stem = if stem.len() > 19 { &stem[..19] } else { stem };
+    match stem.split_once(' ') {
+        Some((date, time)) => format!("{date} {}", time.replace('-', ":")),
+        None => stem.to_string(),
+    }
 }
 
 /// 导出件里的元信息行（标签 + 值）。
@@ -576,15 +713,6 @@ pub fn export_meta(detail: &MeetingDetail) -> Vec<(&'static str, String)> {
     ];
     if let Some(source) = &detail.source_audio {
         rows.push(("原始文件", source.clone()));
-    }
-    // 转写引擎与耗时：排查「这场怎么转得这么慢」时最需要的两条信息。
-    if let Some(backend) = &detail.asr_backend {
-        let device = detail
-            .asr_device
-            .as_deref()
-            .map(|name| format!("（{name}）"))
-            .unwrap_or_default();
-        rows.push(("转写引擎", format!("{backend}{device}")));
     }
     if let Some(secs) = detail.transcribe_secs {
         rows.push(("转写耗时", format_secs(secs)));
@@ -1230,6 +1358,100 @@ INSERT INTO meetings (directory, title, created_at, updated_at)
         assert_eq!(detail.transcribe_secs, None);
     }
 
+    /// 重新生成纪要时，上一版必须原样留档，不能凭空消失。
+    #[test]
+    fn rewriting_a_summary_archives_the_previous_version() {
+        let fixture = Fixture::new();
+        let directory = fixture.meeting("a", "周会", 1_760_000_000, None);
+
+        write_summary(&directory, "第一版
+", Some(1.0)).unwrap();
+        write_summary(&directory, "第二版
+", Some(2.0)).unwrap();
+
+        // 当前版本只有新内容
+        assert_eq!(
+            std::fs::read_to_string(directory.join(SUMMARY_FILE)).unwrap(),
+            "第二版"
+        );
+        let versions = list_summary_versions(&directory).unwrap();
+        assert_eq!(versions.len(), 1, "应该刚好归档一版");
+        assert_eq!(versions[0].chars, 3);
+        assert_eq!(
+            read_summary_version(&directory, &versions[0].file).unwrap(),
+            "第一版"
+        );
+        // 归档目录里的文件不能影响「当前纪要」的判定
+        assert!(directory.join(SUMMARIES_DIR).is_dir());
+    }
+
+    /// 空文件不算版本；不存在的目录返回空列表而不是报错。
+    #[test]
+    fn listing_versions_skips_empty_files_and_missing_folder() {
+        let fixture = Fixture::new();
+        let directory = fixture.meeting("a", "周会", 1_760_000_000, None);
+
+        assert!(list_summary_versions(&directory).unwrap().is_empty());
+
+        let folder = directory.join(SUMMARIES_DIR);
+        std::fs::create_dir_all(&folder).unwrap();
+        std::fs::write(folder.join("2026-10-22 10-31-05.md"), "   
+").unwrap();
+
+        assert!(list_summary_versions(&directory).unwrap().is_empty());
+    }
+
+    /// 版本按时间倒序，显示时间由文件名还原。
+    #[test]
+    fn versions_are_listed_newest_first_with_readable_time() {
+        let fixture = Fixture::new();
+        let directory = fixture.meeting("a", "周会", 1_760_000_000, None);
+        let folder = directory.join(SUMMARIES_DIR);
+        std::fs::create_dir_all(&folder).unwrap();
+        std::fs::write(folder.join("2026-10-21 09-00-00.md"), "旧").unwrap();
+        std::fs::write(folder.join("2026-10-22 10-31-05.md"), "新").unwrap();
+        std::fs::write(folder.join("2026-10-22 10-31-05-2.md"), "同秒第二份").unwrap();
+
+        let versions = list_summary_versions(&directory).unwrap();
+        assert_eq!(versions.len(), 3);
+        assert_eq!(versions[0].created_at, "2026-10-22 10:31:05");
+        assert_eq!(versions[1].created_at, "2026-10-22 10:31:05");
+        assert_eq!(versions[2].created_at, "2026-10-21 09:00:00");
+        assert_eq!(versions[2].chars, 1);
+    }
+
+    /// 删除只动归档，不动当前纪要。
+    #[test]
+    fn deleting_a_version_leaves_the_current_summary_alone() {
+        let fixture = Fixture::new();
+        let directory = fixture.meeting("a", "周会", 1_760_000_000, None);
+        write_summary(&directory, "第一版", None).unwrap();
+        write_summary(&directory, "第二版", None).unwrap();
+        let file = list_summary_versions(&directory).unwrap()[0].file.clone();
+
+        delete_summary_version(&directory, &file).unwrap();
+
+        assert!(list_summary_versions(&directory).unwrap().is_empty());
+        assert_eq!(
+            std::fs::read_to_string(directory.join(SUMMARY_FILE)).unwrap(),
+            "第二版"
+        );
+    }
+
+    /// 版本名来自前端，必须挡住路径穿越。
+    #[test]
+    fn version_names_cannot_escape_the_summaries_folder() {
+        let fixture = Fixture::new();
+        let directory = fixture.meeting("a", "周会", 1_760_000_000, None);
+
+        for bad in ["../metadata.json", r"..\metadata.json", "summary.md", ""] {
+            assert!(
+                read_summary_version(&directory, bad).is_err(),
+                "应该拒绝：{bad}"
+            );
+        }
+    }
+
     /// 磁盘上已经存在的老纪要可能带开头空行，读出来也要抹掉。
     #[test]
     fn a_summary_file_with_leading_blank_lines_reads_back_trimmed() {
@@ -1345,6 +1567,8 @@ INSERT INTO meetings (directory, title, created_at, updated_at)
         let mut detail = fixture.history.get(&directory).unwrap();
         detail.duration_secs = 3725.0;
         detail.transcribe_secs = Some(21.1);
+        // 引擎固定是 SenseVoice / CPU，导出件里不再写这一行 ——
+        // 清单里的字段仍然保留，只是不给用户看了。
         detail.asr_backend = Some("Vulkan".into());
         detail.asr_device = Some("NVIDIA GeForce GTX 1060".into());
 
@@ -1353,7 +1577,7 @@ INSERT INTO meetings (directory, title, created_at, updated_at)
         assert!(markdown.starts_with("# 季度复盘\n"));
         assert!(markdown.contains("- 时长：1:02:05\n"));
         assert!(markdown.contains("- 来源：导入的音频\n"));
-        assert!(markdown.contains("- 转写引擎：Vulkan（NVIDIA GeForce GTX 1060）\n"));
+        assert!(!markdown.contains("转写引擎"));
         assert!(markdown.contains("- 转写耗时：21.1 秒\n"));
         assert!(markdown.contains("- 纪要耗时：8.3 秒\n"));
         assert!(markdown.contains("## 会议纪要\n\n## 会议结论\n预算通过"));

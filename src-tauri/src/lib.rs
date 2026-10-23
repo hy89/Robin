@@ -6,9 +6,9 @@ pub mod cancel;
 pub mod config;
 pub mod export;
 pub mod history;
+pub mod jobs;
 pub mod logging;
 pub mod mix;
-pub mod model_download;
 pub mod recorder;
 pub mod session;
 mod summary;
@@ -98,27 +98,6 @@ fn asr_info() -> Result<AsrInfo, String> {
         model_exists: app_config.asr_model.is_file(),
         model: app_config.asr_model.display().to_string(),
     })
-}
-
-/// Qwen3 模型是否已下载、占了多少字节。
-#[tauri::command]
-fn qwen3_status() -> model_download::Status {
-    model_download::status()
-}
-
-/// 下载 Qwen3 模型（可续传）。进度通过 `qwen3-progress` 事件推给界面，
-/// 全部完成后发 `qwen3-download-done`。
-#[tauri::command(async)]
-async fn qwen3_download<R: Runtime>(app: AppHandle<R>) -> Result<(), String> {
-    model_download::ensure(&app)
-        .await
-        .map_err(|error| format!("{error:#}"))
-}
-
-/// 删除已下载的模型，释放约 1 GB。
-#[tauri::command]
-fn qwen3_delete() -> Result<(), String> {
-    model_download::delete().map_err(|error| format!("{error:#}"))
 }
 
 /// 内置的会议纪要提示词。设置页的「恢复默认」用它填回输入框。
@@ -256,11 +235,51 @@ fn recording_state(recorder: State<'_, Recorder>) -> recorder::RecordingSnapshot
     recorder.snapshot()
 }
 
+/// 详情页发起的后台任务快照；`null` 表示当前没有手动任务在跑。
+///
+/// 界面切页会卸载详情组件，窗口重载还会丢内存状态 —— 挂载时用它对齐一次，
+/// 才能把侧栏的任务条恢复出来。
+#[tauri::command]
+fn job_state() -> Option<jobs::Info> {
+    jobs::current_manual()
+}
+
+/// 任务收尾时统一发 `job-finished`。
+///
+/// 必须**每条出口**都调一次（成功 / 失败 / 中断），否则前端会一直显示「正在执行」。
+/// 只在手动任务上发：录音 / 导入流水线有自己的进度 UI。
+fn emit_job_finished<R: Runtime, T>(
+    app: &AppHandle<R>,
+    job: &jobs::Guard,
+    secs: f64,
+    result: &Result<T, String>,
+) {
+    if !job.is_manual() {
+        return;
+    }
+    let Some(info) = job.info() else { return };
+    let cancelled = result.is_err() && cancel::is_cancelled();
+    let _ = app.emit(
+        "job-finished",
+        serde_json::json!({
+            "kind": info.kind,
+            "directory": info.directory,
+            "cancelled": cancelled,
+            "error": if cancelled { None } else { result.as_ref().err().cloned() },
+            "secs": secs,
+        }),
+    );
+}
+
 /// 转写一场会议：读目录里清单记录的音频 → 转写 → 落盘 → 更新索引。
+///
+/// `manual` 由详情页传 `true`：这种情况下任务要出现在侧栏、并且切页后还能找回。
+/// 录音 / 导入流水线不传，自己用 `session.phase` 显示进度。
 #[tauri::command(async)]
 async fn transcribe_meeting<R: Runtime>(
     app: AppHandle<R>,
     directory: String,
+    manual: Option<bool>,
 ) -> Result<asr::Transcript, String> {
     let dir = PathBuf::from(&directory);
     let manifest = history::read_manifest(&dir)
@@ -274,11 +293,23 @@ async fn transcribe_meeting<R: Runtime>(
         return Err(format!("音频文件不存在：{}", audio.display()));
     }
 
+    // 占位：已有任务在跑就直接拒绝，避免两边抢同一个取消标记 / 子进程。
+    let job = jobs::begin(jobs::Kind::Transcribe, &dir, manual.unwrap_or(false))?;
+    if let (true, Some(info)) = (job.is_manual(), job.info()) {
+        let _ = app.emit("job-started", &info);
+    }
+
     // 新任务开始：清掉上一次的「已取消」标记，否则用户上次点过停止，这次一进来就被打断。
     cancel::begin();
-    let (transcript, run) = run_asr(&app, &audio).await?;
-    finish_transcription(&dir, &transcript, &run)?;
-    Ok(transcript)
+    let started = Instant::now();
+    let result = async {
+        let (transcript, run) = run_asr(&app, &audio).await?;
+        finish_transcription(&dir, &transcript, &run)?;
+        Ok::<_, String>(transcript)
+    }
+    .await;
+    emit_job_finished(&app, &job, started.elapsed().as_secs_f64(), &result);
+    result
 }
 
 /// 导入一个外部音频：建会议目录 → 拷贝音频 → 转写 → 落盘 → 更新索引。
@@ -378,13 +409,14 @@ async fn import_audio<R: Runtime>(
     })
 }
 
-/// 生成会议纪要：读转写正文 → 调大模型（map-reduce）→ 落盘 `summary.md` → 更新索引。
+/// 生成会议纪要：读转写正文 → 调大模型（map-reduce）→ 落盘 → 更新索引。
 ///
-/// 标 `async` 是因为要 await 大模型请求；`SummaryClient` 内部用 tokio 任务做并发。
+/// `manual` 的含义同 `transcribe_meeting`：详情页传 `true` 才会发任务事件。
 #[tauri::command(async)]
 async fn generate_summary<R: Runtime>(
     app: AppHandle<R>,
     directory: String,
+    manual: Option<bool>,
 ) -> Result<String, String> {
     let dir = PathBuf::from(&directory);
     let detail = history::History::open_default()
@@ -400,55 +432,69 @@ async fn generate_summary<R: Runtime>(
         return Err("还没有配置大模型 API Key，请先到「设置」里填写".into());
     }
 
-    let client = summary::SummaryClient::new(app_config);
-    let handle = app.clone();
-    // 只计大模型这一步的耗时 —— 读库、读配置都是毫秒级，混进来反而看不清。
-    let started = Instant::now();
-    cancel::begin();
-    // 取消靠 `select!`：谁先完成听谁的。取消时整个 future 被丢掉，
-    // 在途的 HTTP 请求随之断掉（map-reduce 的并发任务也一起没了）。
-    let result = tokio::select! {
-        result = client.generate_with_progress(&transcript, move |progress| {
-            let _ = handle.emit(
-                "summary-progress",
-                serde_json::json!({
-                    "stage": progress.stage.label(),
-                    "current": progress.current,
-                    "total": progress.total,
-                }),
-            );
-        }) => result,
-        _ = cancel::wait_cancelled() => Err(anyhow::anyhow!(cancel::CANCELLED_MESSAGE)),
-    };
-    let markdown = result.map_err(|error| {
-        if cancel::is_cancelled() {
-            logging::warn(format!("纪要生成被用户中断：{}", dir.display()));
-        }
-        format!("{error:#}")
-    })?;
-    let secs = started.elapsed().as_secs_f64();
-
-    // 空正文绝不能落盘：写下空的 `summary.md` 会留下一场「看着有纪要、点进去什么都没有」
-    // 的会议，用户还以为是自己没点到。宁可报错，让他知道这次没成功。
-    if markdown.trim().is_empty() {
-        logging::error(format!(
-            "纪要生成中止：模型返回空正文（{}，耗时 {secs:.1}s）",
-            dir.display()
-        ));
-        return Err("模型返回了空内容，纪要没有生成。详细请求与响应见日志。".into());
+    let job = jobs::begin(jobs::Kind::Summary, &dir, manual.unwrap_or(false))?;
+    if let (true, Some(info)) = (job.is_manual(), job.info()) {
+        let _ = app.emit("job-started", &info);
     }
 
-    history::write_summary(&dir, &markdown, Some(secs)).map_err(|error| format!("{error:#}"))?;
-    logging::info(format!(
-        "纪要已落盘：{}（{:.1}s，{} 字符）",
-        dir.join("summary.md").display(),
-        secs,
-        markdown.chars().count()
-    ));
-    // 前端靠它把「转写 + 纪要」的总耗时拼出来（两者是先后跑的，所以是相加）。
-    let _ = app.emit("summary-finished", serde_json::json!({ "secs": secs }));
-    reindex(&dir)?;
-    Ok(markdown)
+    // 只计大模型这一步的耗时 —— 读库、读配置都是毫秒级，混进来反而看不清。
+    let started = Instant::now();
+    let result = async {
+        let client = summary::SummaryClient::new(app_config);
+        let handle = app.clone();
+        let progress_dir = directory.clone();
+        cancel::begin();
+        // 取消靠 `select!`：谁先完成听谁的。取消时整个 future 被丢掉，
+        // 在途的 HTTP 请求随之断掉（map-reduce 的并发任务也一起没了）。
+        let result = tokio::select! {
+            result = client.generate_with_progress(&transcript, move |progress| {
+                let _ = handle.emit(
+                    "summary-progress",
+                    serde_json::json!({
+                        "stage": progress.stage.label(),
+                        "current": progress.current,
+                        "total": progress.total,
+                        "directory": progress_dir,
+                    }),
+                );
+            }) => result,
+            _ = cancel::wait_cancelled() => Err(anyhow::anyhow!(cancel::CANCELLED_MESSAGE)),
+        };
+        let markdown = result.map_err(|error| {
+            if cancel::is_cancelled() {
+                logging::warn(format!("纪要生成被用户中断：{}", dir.display()));
+            }
+            format!("{error:#}")
+        })?;
+        let secs = started.elapsed().as_secs_f64();
+
+        // 空正文绝不能落盘：写下空的 `summary.md` 会留下一场「看着有纪要、点进去什么都没有」
+        // 的会议，用户还以为是自己没点到。宁可报错，让他知道这次没成功。
+        if markdown.trim().is_empty() {
+            logging::error(format!(
+                "纪要生成中止：模型返回空正文（{}，耗时 {secs:.1}s）",
+                dir.display()
+            ));
+            return Err("模型返回了空内容，纪要没有生成。详细请求与响应见日志。".into());
+        }
+
+        history::write_summary(&dir, &markdown, Some(secs))
+            .map_err(|error| format!("{error:#}"))?;
+        logging::info(format!(
+            "纪要已落盘：{}（{:.1}s，{} 字符）",
+            dir.join("summary.md").display(),
+            secs,
+            markdown.chars().count()
+        ));
+        // 前端靠它把「转写 + 纪要」的总耗时拼出来（两者是先后跑的，所以是相加）。
+        let _ = app.emit("summary-finished", serde_json::json!({ "secs": secs }));
+        reindex(&dir)?;
+        Ok::<String, String>(markdown)
+    }
+    .await;
+
+    emit_job_finished(&app, &job, started.elapsed().as_secs_f64(), &result);
+    result
 }
 
 /// 会议列表，时间倒序；`query` 非空时按标题 + 转写正文过滤。
@@ -480,11 +526,43 @@ fn rename_meeting(directory: String, title: String) -> Result<(), String> {
 /// 格式由**目标路径的扩展名**决定：`.docx` → Word，其它一律 Markdown。
 /// 路径由界面用保存对话框拿到，所以用户选哪个格式，文件名就带哪个后缀。
 #[tauri::command(async)]
-fn export_meeting(directory: String, target: String) -> Result<(), String> {
-    let detail = history::History::open_default()
+fn export_meeting(
+    directory: String,
+    target: String,
+    summary_version: Option<String>,
+) -> Result<(), String> {
+    let mut detail = history::History::open_default()
         .and_then(|db| db.get(Path::new(&directory)))
         .map_err(|error| format!("{error:#}"))?;
+    // 导出历史版本时，只替换纪要正文；转写始终用当前稿 —— 用户要的是
+    // 「这一版纪要 + 现在的转写」，不是把整场会议回滚到过去。
+    if let Some(file) = summary_version {
+        detail.summary_markdown =
+            history::read_summary_version(Path::new(&directory), &file)
+                .map_err(|error| format!("{error:#}"))?;
+        detail.has_summary = true;
+    }
     export::export(&detail, Path::new(&target)).map_err(|error| format!("{error:#}"))
+}
+
+/// 列出这场会议的历史纪要版本（最新的在前）。
+#[tauri::command(async)]
+fn list_summary_versions(directory: String) -> Result<Vec<history::SummaryVersion>, String> {
+    history::list_summary_versions(Path::new(&directory)).map_err(|error| format!("{error:#}"))
+}
+
+/// 读某一版历史纪要的正文，给「查看 / 复制」用。
+#[tauri::command(async)]
+fn get_summary_version(directory: String, file: String) -> Result<String, String> {
+    history::read_summary_version(Path::new(&directory), &file)
+        .map_err(|error| format!("{error:#}"))
+}
+
+/// 删掉某一版历史纪要。当前 `summary.md` 不受影响。
+#[tauri::command(async)]
+fn delete_summary_version(directory: String, file: String) -> Result<(), String> {
+    history::delete_summary_version(Path::new(&directory), &file)
+        .map_err(|error| format!("{error:#}"))
 }
 
 /// 删除整场会议（目录 + 索引行）。路径护栏在 `history::History::remove` 里。
@@ -556,16 +634,13 @@ async fn run_asr<R: Runtime>(
     audio: &Path,
 ) -> Result<(asr::Transcript, asr::RunInfo), String> {
     let app_config = config::load().map_err(|error| format!("{error:#}"))?;
-    let engine = asr::Engine::from_slug(&app_config.asr_engine);
     let runner = AsrRunner {
         vad_exe: app_config.asr_vad_exe.clone(),
         vad: app_config.asr_vad.clone(),
         model: app_config.asr_model.clone(),
         tokens: app_config.asr_tokens.clone(),
-        engine,
-        qwen3_dir: config::qwen3_dir(),
+        threads: app_config.asr_threads,
     };
-    logging::info(format!("识别引擎：{}", engine.label()));
     let prepared = audio::prepare_for_asr(audio).map_err(|error| {
         logging::error(format!("音频预处理失败（{}）：{error:#}", audio.display()));
         format!("{error:#}")
@@ -754,9 +829,6 @@ pub fn run() {
             get_config,
             save_config,
             asr_info,
-            qwen3_status,
-            qwen3_download,
-            qwen3_delete,
             summary_prompt_default,
             app_paths,
             reveal_log_folder,
@@ -768,6 +840,7 @@ pub fn run() {
             pause_recording,
             resume_recording,
             recording_state,
+            job_state,
             transcribe_meeting,
             import_audio,
             generate_summary,
@@ -775,6 +848,9 @@ pub fn run() {
             get_meeting,
             rename_meeting,
             export_meeting,
+            list_summary_versions,
+            get_summary_version,
+            delete_summary_version,
             delete_meeting,
             reveal_meeting_folder,
         ])

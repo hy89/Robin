@@ -45,6 +45,35 @@ export interface AsrRunState {
   secs: number;
 }
 
+/** 详情页手动发起的长任务。 */
+export type DetailTaskKind = "transcribe" | "summary";
+
+/**
+ * 从会议详情页发起的后台任务（重新转写 / 生成纪要）。
+ *
+ * 它必须活在 Provider 里：详情页一切走就被卸载，任务却还在后端跑。
+ * `Sidebar` 常驻，靠它显示「正在执行」并支持点击找回。
+ */
+export interface DetailTask {
+  kind: DetailTaskKind;
+  directory: string;
+  title: string;
+  /** 毫秒时间戳，前端算「已运行」用。 */
+  startedAt: number;
+  /** 纪要的分段进度；转写没有百分比，为 null。 */
+  progress: { stage: string; current: number; total: number } | null;
+}
+
+/** 刚结束的任务：侧栏留几秒，让不在详情页的用户知道跑完了。 */
+export interface FinishedTask {
+  kind: DetailTaskKind;
+  directory: string;
+  title: string;
+  cancelled: boolean;
+  error: string | null;
+  secs: number | null;
+}
+
 /**
  * 需要**弹窗**告知用户的异常。
  *
@@ -112,6 +141,18 @@ export interface SessionValue {
   historyVersion: number;
   /** 是否处于「不可开始新任务」的处理中状态。 */
   busy: boolean;
+  /**
+   * 详情页手动发起的后台任务。切页、窗口重载都不会丢 —— 重载后由 `job_state` 恢复。
+   */
+  detailTask: DetailTask | null;
+  /** 刚结束的任务（侧栏展示 8 秒）。 */
+  finishedTask: FinishedTask | null;
+  /** 在详情页点「重新转写」：任务登记到全局，切页也看得见。 */
+  retranscribeMeeting: (directory: string, title: string) => Promise<void>;
+  /** 在详情页点「生成纪要」。 */
+  summarizeMeeting: (directory: string, title: string) => Promise<void>;
+  /** 中断详情页发起的任务。 */
+  cancelDetailTask: () => Promise<void>;
   startRecording: (options: RecordingOptions) => Promise<void>;
   stopRecording: () => Promise<void>;
   pauseRecording: () => Promise<void>;
@@ -162,6 +203,8 @@ export function SessionProvider({ children }: { children: ReactNode }) {
   const [lastRun, setLastRun] = useState<AsrRunState | null>(null);
   const [summarySecs, setSummarySecs] = useState<number | null>(null);
   const [summaryPlanned, setSummaryPlanned] = useState(false);
+  const [detailTask, setDetailTask] = useState<DetailTask | null>(null);
+  const [finishedTask, setFinishedTask] = useState<FinishedTask | null>(null);
 
   /**
    * 这一轮任务是否被用户主动中断过。
@@ -170,6 +213,21 @@ export function SessionProvider({ children }: { children: ReactNode }) {
    * 放 state 还会因为异步回调里读到旧值而出错。
    */
   const cancelRequested = useRef(false);
+
+  /**
+   * 任务状态的镜像。
+   *
+   * 事件订阅只在挂载时注册一次，回调里读 state 会读到旧值；
+   * 用 ref 保证「结束时该清谁、标题是什么」永远是最新的。
+   */
+  const detailTaskRef = useRef<DetailTask | null>(null);
+  /** 「已完成」提示的定时器；同时只有一个，重复结束直接覆盖。 */
+  const finishedTimer = useRef<number | null>(null);
+
+  const setTask = useCallback((next: DetailTask | null) => {
+    detailTaskRef.current = next;
+    setDetailTask(next);
+  }, []);
 
   const bumpHistory = useCallback(
     () => setHistoryVersion((version) => version + 1),
@@ -194,6 +252,93 @@ export function SessionProvider({ children }: { children: ReactNode }) {
       // 任务可能刚好自己结束了，无所谓
     }
   }, []);
+
+  /**
+   * 详情页的长任务入口。任务状态放全局，详情页卸载也不影响。
+   *
+   * 失败时**在这里**弹窗，而不是等详情页 catch —— 用户可能已经切走了，
+   * 详情页的 setError 会落在一个不存在的组件上。
+   */
+  const startDetailTask = useCallback(
+    async (kind: DetailTaskKind, directory: string, title: string) => {
+      // 新一轮任务开始：清掉上一轮的「我点过停止」，否则这次失败会被误当成中断。
+      cancelRequested.current = false;
+      // 录音 / 自动转写 / 自动纪要也在跑时不允许插队：它们与手动任务共用
+      // 同一个取消标记和同一个 ASR 子进程槽位。
+      if (
+        phase === "recording" ||
+        phase === "paused" ||
+        phase === "saving" ||
+        phase === "transcribing" ||
+        phase === "summarizing"
+      ) {
+        notify({
+          kind: "warning",
+          title: "当前有任务在进行",
+          message: "等录音或自动转写结束后再操作。",
+        });
+        return;
+      }
+
+      // 用局部变量接住，别让 TS 的控制流把 `ref.current` 收窄成 null。
+      const running: DetailTask | null = detailTaskRef.current;
+      if (running) {
+        notify({
+          kind: "warning",
+          title: "有任务正在执行",
+          message: `「${running.title}」还在${running.kind === "summary" ? "生成纪要" : "转写"}，等它结束再开始。`,
+        });
+        return;
+      }
+
+      setTask({
+        kind,
+        directory,
+        title,
+        startedAt: Date.now(),
+        progress: null,
+      });
+
+      try {
+        if (kind === "transcribe") {
+          await api.transcribeMeeting(directory, true);
+        } else {
+          await api.summarizeMeeting(directory, true);
+        }
+      } catch (error) {
+        // 后端在「开始前」就拒绝时不会发 job-finished（缺 Key、已有任务……），
+        // 这里兜底清掉乐观状态，并把原因告诉用户。
+        const active = detailTaskRef.current;
+        if (active && active.directory === directory) setTask(null);
+        // 「已中断」不是失败：`cancelJob` 会置位，详情页靠 job-finished 显示中性提示。
+        if (cancelRequested.current) {
+          cancelRequested.current = false;
+          return;
+        }
+        notify({
+          kind: "error",
+          title: kind === "summary" ? "生成纪要失败" : "重新转写失败",
+          message: String(error),
+        });
+      }
+    },
+    [notify, phase, setTask],
+  );
+
+  const retranscribeMeeting = useCallback(
+    (directory: string, title: string) => startDetailTask("transcribe", directory, title),
+    [startDetailTask],
+  );
+
+  const summarizeMeeting = useCallback(
+    (directory: string, title: string) => startDetailTask("summary", directory, title),
+    [startDetailTask],
+  );
+
+  /** 中断详情页的任务；与录音流水线共用同一个后端取消入口。 */
+  const cancelDetailTask = useCallback(async () => {
+    await cancelJob();
+  }, [cancelJob]);
 
   /** 开始新任务时把上一轮的耗时/后端清掉，免得旧数字挂在新任务上。 */
   const clearRunInfo = useCallback(() => {
@@ -237,16 +382,91 @@ export function SessionProvider({ children }: { children: ReactNode }) {
       listen<SummaryFinished>("summary-finished", (event) => {
         setSummarySecs(event.payload.secs);
       }),
+      // 详情页手动任务的权威来源：即使前端是乐观置上的，也以后端这条为准。
+      listen<{
+        kind: DetailTaskKind;
+        directory: string;
+        title: string;
+        started_at: number;
+      }>("job-started", (event) => {
+        const payload = event.payload;
+        setTask({
+          kind: payload.kind,
+          directory: payload.directory,
+          title: payload.title,
+          startedAt: payload.started_at * 1000,
+          progress: null,
+        });
+      }),
+      listen<{
+        stage: string;
+        current: number;
+        total: number;
+        directory: string;
+      }>("summary-progress", (event) => {
+        const payload = event.payload;
+        const active = detailTaskRef.current;
+        // 只有正在跑的这场会议的进度才更新；别把别处的进度画到自己头上。
+        if (!active || active.directory !== payload.directory) return;
+        setTask({
+          ...active,
+          progress: {
+            stage: payload.stage,
+            current: payload.current,
+            total: payload.total,
+          },
+        });
+      }),
+      listen<{
+        kind: DetailTaskKind;
+        directory: string;
+        cancelled: boolean;
+        error: string | null;
+        secs: number | null;
+      }>("job-finished", (event) => {
+        const payload = event.payload;
+        const active = detailTaskRef.current;
+        setTask(null);
+        bumpHistory();
+        setFinishedTask({
+          kind: payload.kind,
+          directory: payload.directory,
+          title:
+            active?.title ??
+            payload.directory.split(/[\/]/).filter(Boolean).pop() ??
+            payload.directory,
+          cancelled: payload.cancelled,
+          error: payload.error,
+          secs: payload.secs,
+        });
+        if (finishedTimer.current != null) window.clearTimeout(finishedTimer.current);
+        finishedTimer.current = window.setTimeout(() => setFinishedTask(null), 8000);
+      }),
     ];
     return () => {
       subscriptions.forEach((subscription) =>
         subscription.then((unlisten) => unlisten()),
       );
+      if (finishedTimer.current != null) window.clearTimeout(finishedTimer.current);
     };
-  }, []);
+  }, [bumpHistory, setTask]);
 
-  // 重新挂载（例如开发时热更新）后与后端实际状态对齐。
+  // 重新挂载（例如开发时热更新、窗口重载）后与后端实际状态对齐：
+  // 录音状态之外，还要把可能仍在跑的后台任务恢复出来。
   useEffect(() => {
+    api
+      .jobState()
+      .then((snapshot) => {
+        if (!snapshot) return;
+        setTask({
+          kind: snapshot.kind,
+          directory: snapshot.directory,
+          title: snapshot.title,
+          startedAt: snapshot.started_at * 1000,
+          progress: null,
+        });
+      })
+      .catch(() => {});
     api
       .recordingState()
       .then((snapshot) => {
@@ -363,6 +583,14 @@ export function SessionProvider({ children }: { children: ReactNode }) {
    */
   const importAudio = useCallback(
     async (path: string) => {
+      if (detailTaskRef.current) {
+        notify({
+          kind: "warning",
+          title: "有任务正在执行",
+          message: `「${detailTaskRef.current.title}」还在处理中，等它结束再导入。`,
+        });
+        return;
+      }
       setError("");
       setWarning("");
       setNotice(null);
@@ -405,11 +633,19 @@ export function SessionProvider({ children }: { children: ReactNode }) {
       setStatusText("转写完成");
       setPhase("done");
     },
-    [bumpHistory, clearLevels, clearRunInfo, runSummaryStep],
+    [bumpHistory, clearLevels, clearRunInfo, notify, runSummaryStep],
   );
 
   const startRecording = useCallback(
     async (options: RecordingOptions) => {
+      if (detailTaskRef.current) {
+        notify({
+          kind: "warning",
+          title: "有任务正在执行",
+          message: `「${detailTaskRef.current.title}」还在处理中，等它结束再开始录音。`,
+        });
+        return;
+      }
       setError("");
       setWarning("");
       setNotice(null);
@@ -449,7 +685,7 @@ export function SessionProvider({ children }: { children: ReactNode }) {
       setStatusText("");
       setPhase("error");
     }
-  }, [bumpHistory, clearLevels, runTranscription]);
+  }, [bumpHistory, clearLevels, notify, runTranscription]);
 
   const pauseRecording = useCallback(async () => {
     try {
@@ -511,6 +747,11 @@ export function SessionProvider({ children }: { children: ReactNode }) {
         phase === "saving" ||
         phase === "transcribing" ||
         phase === "summarizing",
+      detailTask,
+      finishedTask,
+      retranscribeMeeting,
+      summarizeMeeting,
+      cancelDetailTask,
       startRecording,
       stopRecording,
       pauseRecording,
@@ -539,6 +780,11 @@ export function SessionProvider({ children }: { children: ReactNode }) {
       summarySecs,
       summaryPlanned,
       historyVersion,
+      detailTask,
+      finishedTask,
+      retranscribeMeeting,
+      summarizeMeeting,
+      cancelDetailTask,
       startRecording,
       stopRecording,
       pauseRecording,

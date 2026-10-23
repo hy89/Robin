@@ -1,7 +1,6 @@
 import { useEffect, useState } from "react";
 import { open } from "@tauri-apps/plugin-dialog";
 import { asrInfo, getConfig, saveConfig } from "../lib/api";
-import { describeBackend } from "../lib/asr";
 import { formatDuration, formatSeconds } from "../lib/format";
 import { useSession, type JobPhase } from "../lib/session";
 import type { AppConfig, AsrInfo } from "../lib/types";
@@ -204,26 +203,15 @@ export default function RecordView({ onOpenSettings, onOpenMeeting }: Props) {
                     ? "录音和转写都已归档到会议历史"
                     : phase === "cancelled"
                       ? "任务被中断，已有内容仍然保留在会议历史里"
-                      : "本地 FunASR 识别，音频不会上传到任何服务器"}
+                      : "本地转写，音频不会上传到任何服务器"}
                 </p>
               </div>
 
-              {/* 这一轮到底跑在哪块卡上、各花了多久 —— 设置里填的是「自动」，
-                  不显示出来用户就只能猜。中断时可能根本没跑到转写，所以要有 lastRun 才显示。 */}
+              {/* 只有耗时值得看：引擎固定是 SenseVoice / CPU，写出来只是噪音。
+                  中断时可能根本没跑到转写，所以要有 lastRun 才显示。 */}
               {isFinished && session.lastRun && (
                 <div className="w-full rounded-xl border border-slate-200 bg-slate-50 px-4 py-3 text-xs text-slate-500">
-                  {/* 设备名很长（`Vulkan · NVIDIA GeForce GTX 1060`），
-                      和标签挤一行会被截断，所以标签一行、值一行。 */}
                   <div>
-                    <span>转写引擎</span>
-                    <div className="mt-0.5 font-medium text-slate-700">
-                      {describeBackend(
-                        session.lastRun.backend,
-                        session.lastRun.device,
-                      )}
-                    </div>
-                  </div>
-                  <div className="mt-2">
                     <span>耗时</span>
                     <div className="mt-0.5 font-mono text-slate-700">
                       转写 {formatSeconds(session.lastRun.secs)}
@@ -354,12 +342,6 @@ export default function RecordView({ onOpenSettings, onOpenMeeting }: Props) {
 
         <div className="w-full max-w-lg rounded-xl border border-slate-200 bg-white px-4 py-3 text-xs text-slate-500">
           <div className="flex items-center justify-between gap-3">
-            <span>识别模式</span>
-            <span className="font-mono text-slate-700">
-              {config?.asr_engine === "qwen3" ? "准确 · Qwen3-ASR" : "快速 · SenseVoice"}
-            </span>
-          </div>
-          <div className="mt-2 flex items-center justify-between gap-3">
             <span>运行状态</span>
             {ready ? (
               <span className="text-emerald-600">就绪</span>
