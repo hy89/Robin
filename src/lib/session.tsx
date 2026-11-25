@@ -9,7 +9,14 @@ import {
   type ReactNode,
 } from "react";
 import { listen } from "@tauri-apps/api/event";
+import { getCurrentWindow } from "@tauri-apps/api/window";
+import {
+  isPermissionGranted,
+  requestPermission,
+  sendNotification,
+} from "@tauri-apps/plugin-notification";
 import * as api from "./api";
+import { formatDuration } from "./format";
 import type {
   AppConfig,
   AsrFinished,
@@ -34,6 +41,23 @@ export type JobPhase =
   /** 用户主动点了「停止」。**不是出错**，界面上要说「已中断」而不是「失败」。 */
   | "cancelled"
   | "error";
+
+/**
+ * 长任务结束时的系统通知（右下角弹一条）。
+ *
+ * 用户会把窗口切走甚至最小化，页内提示根本看不见 —— 只有用系统通知才能把人叫回来。
+ * 标题写应用名：Windows 的通知一般自带应用名，但绿色版（未走安装包）可能显示不出来，
+ * 写在标题里保证「一眼知道是谁弹的」。内容只说「处理完成」，细节回界面看。
+ */
+async function notifyDone() {
+  try {
+    let granted = await isPermissionGranted();
+    if (!granted) granted = (await requestPermission()) === "granted";
+    if (granted) sendNotification({ title: "知更鸟", body: "处理完成" });
+  } catch {
+    // 通知发不出去就算了：它是锦上添花，不能影响主流程
+  }
+}
 
 /** 最近一次转写实际跑在哪、跑了多久（来自后端的 `asr-finished`）。 */
 export interface AsrRunState {
@@ -167,6 +191,8 @@ export interface SessionValue {
   detailTask: DetailTask | null;
   /** 刚结束的任务（侧栏展示 8 秒）。 */
   finishedTask: FinishedTask | null;
+  /** 最近一次「处理完成」的时间戳；窗口内右下角浮层靠它出现（0 = 还没完成过）。 */
+  doneAt: number;
   /** 在详情页点「重新转写」：任务登记到全局，切页也看得见。 */
   retranscribeMeeting: (directory: string, title: string) => Promise<void>;
   /** 在详情页点「生成纪要」。 */
@@ -232,6 +258,7 @@ export function SessionProvider({ children }: { children: ReactNode }) {
   const [detailTask, setDetailTask] = useState<DetailTask | null>(null);
   const [transcribePrompt, setTranscribePromptState] = useState<TranscribePrompt | null>(null);
   const [finishedTask, setFinishedTask] = useState<FinishedTask | null>(null);
+  const [doneAt, setDoneAt] = useState(0);
 
   /**
    * 这一轮任务是否被用户主动中断过。
@@ -252,6 +279,17 @@ export function SessionProvider({ children }: { children: ReactNode }) {
   const transcribePromptRef = useRef<TranscribePrompt | null>(null);
   /** 「已完成」提示的定时器；同时只有一个，重复结束直接覆盖。 */
   const finishedTimer = useRef<number | null>(null);
+
+  /**
+   * 「处理完成」：系统通知（右下角弹窗）+ 窗口内浮层。
+   *
+   * 系统通知受 Windows 的勿扰 / 横幅开关影响，可能只进通知中心不弹；
+   * 窗口内的浮层不依赖任何系统设置，窗口可见时一定看得到。
+   */
+  const markDone = useCallback(() => {
+    setDoneAt(Date.now());
+    void notifyDone();
+  }, []);
 
   const setTask = useCallback((next: DetailTask | null) => {
     detailTaskRef.current = next;
@@ -492,6 +530,7 @@ export function SessionProvider({ children }: { children: ReactNode }) {
           error: payload.error,
           secs: payload.secs,
         });
+        if (!payload.cancelled && !payload.error) markDone();
         if (finishedTimer.current != null) window.clearTimeout(finishedTimer.current);
         finishedTimer.current = window.setTimeout(() => setFinishedTask(null), 8000);
       }),
@@ -503,6 +542,28 @@ export function SessionProvider({ children }: { children: ReactNode }) {
       if (finishedTimer.current != null) window.clearTimeout(finishedTimer.current);
     };
   }, [bumpHistory, setTask]);
+
+  /**
+   * 录音时的「别忘了我在录」提示：窗口标题带计时 + 任务栏图标叠红点。
+   *
+   * 开会的人很容易把窗口切走甚至最小化，回来就忘了点停止；
+   * 标题在任务栏悬停和 Alt+Tab 里都看得见，红点让最小化状态下也一眼可辨。
+   * 离开录音态（保存中 / 转写中 / 空闲）就恢复原状。
+   */
+  useEffect(() => {
+    const win = getCurrentWindow();
+    if (phase === "recording" || phase === "paused") {
+      const label = phase === "paused" ? "已暂停" : "录音中";
+      win.setTitle(`● ${label} ${formatDuration(durationSecs)}`).catch(() => {});
+    } else {
+      win.setTitle("知更鸟").catch(() => {});
+    }
+  }, [phase, durationSecs]);
+
+  useEffect(() => {
+    const recording = phase === "recording" || phase === "paused";
+    api.setRecordingBadge(recording).catch(() => {});
+  }, [phase]);
 
   // 重新挂载（例如开发时热更新、窗口重载）后与后端实际状态对齐：
   // 录音状态之外，还要把可能仍在跑的后台任务恢复出来。
@@ -622,10 +683,11 @@ export function SessionProvider({ children }: { children: ReactNode }) {
 
       if (await runSummaryStep(directory, config)) return;
 
+      markDone();
       setStatusText("转写完成");
       setPhase("done");
     },
-    [bumpHistory, clearRunInfo, runSummaryStep],
+    [bumpHistory, clearRunInfo, markDone, runSummaryStep],
   );
 
   /**
@@ -684,10 +746,11 @@ export function SessionProvider({ children }: { children: ReactNode }) {
 
       if (await runSummaryStep(directory, config)) return;
 
+      markDone();
       setStatusText("转写完成");
       setPhase("done");
     },
-    [bumpHistory, clearLevels, clearRunInfo, notify, runSummaryStep],
+    [bumpHistory, clearLevels, clearRunInfo, markDone, notify, runSummaryStep],
   );
 
   /**
@@ -876,6 +939,7 @@ export function SessionProvider({ children }: { children: ReactNode }) {
         phase === "summarizing",
       detailTask,
       finishedTask,
+      doneAt,
       transcribePrompt,
       confirmTranscribe,
       cancelTranscribePrompt,

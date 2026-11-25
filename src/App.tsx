@@ -4,6 +4,7 @@ import Sidebar from "./components/Sidebar";
 import RecordView from "./components/RecordView";
 import SettingsView from "./components/SettingsView";
 import MeetingDetailView from "./components/MeetingDetailView";
+import DoneToast from "./components/DoneToast";
 import NoticeDialog from "./components/NoticeDialog";
 import TranscribeOptionsDialog from "./components/TranscribeOptionsDialog";
 import { SessionProvider, useSession } from "./lib/session";
@@ -67,6 +68,8 @@ function Shell() {
       </div>
       {/* 异常弹窗挂在最外层：无论当前在哪个视图，失败都要能弹到用户眼前。 */}
       <NoticeDialog />
+      {/* 处理完成的窗口内提示：系统通知被勿扰/横幅设置挡住时兜底 */}
+      <DoneToast />
       {/* 录音停止 / 导入 / 重新转写都要先选「是否区分说话人 + 人数」 */}
       <TranscribeOptionsDialog />
     </div>

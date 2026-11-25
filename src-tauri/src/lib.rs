@@ -539,6 +539,23 @@ fn rename_meeting(directory: String, title: String) -> Result<(), String> {
         .map_err(|error| format!("{error:#}"))
 }
 
+/// 录音时在任务栏图标上叠一个红点（Windows）—— 切走窗口、最小化之后，
+/// 这是唯一还看得见的「正在录音」提示。停止录音时清除。
+///
+/// 叠加失败只写日志：它是辅助提示，不该因为它让录音失败。
+#[tauri::command]
+fn set_recording_badge(window: tauri::WebviewWindow, active: bool) {
+    let result = if active {
+        let icon = tauri::include_image!("icons/recording-badge.png");
+        window.set_overlay_icon(Some(icon))
+    } else {
+        window.set_overlay_icon(None)
+    };
+    if let Err(error) = result {
+        logging::warn(format!("任务栏角标设置失败：{error}"));
+    }
+}
+
 /// 复制全文用的纯文本：`[00:01:12] 说话人 1：正文`，一行一段。
 ///
 /// 格式和 Markdown / Word 导出同源（`history::transcript_entries`），
@@ -817,6 +834,7 @@ pub fn run() {
     tauri::Builder::default()
         .plugin(tauri_plugin_opener::init())
         .plugin(tauri_plugin_dialog::init())
+        .plugin(tauri_plugin_notification::init())
         .manage(Recorder::new())
         .setup(|app| {
             let handle = app.handle();
@@ -888,6 +906,7 @@ pub fn run() {
             pause_recording,
             resume_recording,
             recording_state,
+            set_recording_badge,
             job_state,
             transcribe_meeting,
             import_audio,

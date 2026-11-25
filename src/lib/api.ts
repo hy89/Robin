@@ -127,6 +127,10 @@ export const exportMeeting = (
   summaryVersion: string | null = null,
 ) => invoke<void>("export_meeting", { directory, target, summaryVersion });
 
+/** 录音时在任务栏图标上叠红点（Windows），停止时清除；失败静默。 */
+export const setRecordingBadge = (active: boolean) =>
+  invoke<void>("set_recording_badge", { active });
+
 /** 复制全文用的纯文本：`[00:01:12] 说话人 1：正文`，一行一段。 */
 export const transcriptText = (directory: string) =>
   invoke<string>("transcript_text", { directory });
