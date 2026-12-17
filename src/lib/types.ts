@@ -47,13 +47,27 @@ export interface AppPaths {
 }
 
 /** 与 Rust 侧 `AsrInfo` 对齐。 */
-/** 详情页手动任务的快照（后端 `job_state` 的返回）。 */
+/** 后台任务快照（后端 `job_state` 的返回）。 */
 export interface JobSnapshot {
+  /** 后端任务 id；`cancel_job(id)` 用它取消指定任务。 */
+  id: number;
   kind: "transcribe" | "summary";
   directory: string;
   title: string;
   /** Unix 秒。 */
   started_at: number;
+  /** 详情页手动发起为 true，录音 / 导入流水线为 false。 */
+  manual: boolean;
+}
+
+/** 一轮「对话调整纪要」的记录（存在会议目录的 `adjustments.json`）。 */
+export interface AdjustmentEntry {
+  /** 用户提出的调整要求。 */
+  instruction: string;
+  /** 这一轮调整后生成的纪要正文。 */
+  summary: string;
+  /** 调整时间。 */
+  created_at: string;
 }
 
 /** 一个历史纪要版本（文件在会议目录的 `summaries/` 下）。 */

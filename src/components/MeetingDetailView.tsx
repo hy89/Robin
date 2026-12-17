@@ -1,9 +1,10 @@
-import { useCallback, useEffect, useState } from "react";
-import { confirm, save } from "@tauri-apps/plugin-dialog";
+import { useCallback, useEffect, useRef, useState } from "react";
+import { confirm, open, save } from "@tauri-apps/plugin-dialog";
 import {
   deleteMeeting,
   exportMeeting,
   getMeeting,
+  listAdjustments,
   listSummaryVersions,
   renameMeeting,
   revealMeetingFolder,
@@ -12,7 +13,8 @@ import {
 import { totalSecs } from "../lib/asr";
 import { formatDateTime, formatDuration, formatSeconds } from "../lib/format";
 import { useSession } from "../lib/session";
-import type { MeetingDetail } from "../lib/types";
+import type { AdjustmentEntry, MeetingDetail } from "../lib/types";
+import SummaryPromptDialog from "./SummaryPromptDialog";
 import SummaryVersionsDialog from "./SummaryVersionsDialog";
 import TranscriptSegments from "./TranscriptSegments";
 
@@ -57,6 +59,20 @@ export default function MeetingDetailView({
   /** 历史版本数量：有归档才显示入口，避免空按钮占位。 */
   const [versionCount, setVersionCount] = useState(0);
   const [showVersions, setShowVersions] = useState(false);
+  /** 生成纪要时一并交给大模型的参考文档 / 粘贴内容（会议主题与背景资料）。 */
+  const [references, setReferences] = useState<string[]>([]);
+  const [notes, setNotes] = useState<string[]>([]);
+  const [pasting, setPasting] = useState(false);
+  const [pasteDraft, setPasteDraft] = useState("");
+  /** 对话调整纪要：输入、持久化的对话记录与正在处理的一轮。 */
+  const [adjustDraft, setAdjustDraft] = useState("");
+  /** 对话调整面板默认折叠，需要时点开。 */
+  const [adjustOpen, setAdjustOpen] = useState(false);
+  /** 生成 / 重新生成纪要前，是否打开「本次提示词」编辑弹窗。 */
+  const [showPromptDialog, setShowPromptDialog] = useState(false);
+  const [adjustments, setAdjustments] = useState<AdjustmentEntry[]>([]);
+  const [pendingAdjust, setPendingAdjust] = useState<string | null>(null);
+  const adjustScrollRef = useRef<HTMLDivElement | null>(null);
 
   const load = useCallback(async () => {
     setError("");
@@ -71,8 +87,38 @@ export default function MeetingDetailView({
   useEffect(() => {
     setEditing(false);
     setTab("transcript");
+    setReferences([]);
+    setNotes([]);
+    setPasting(false);
+    setPasteDraft("");
+    setAdjustDraft("");
+    setAdjustOpen(false);
+    setShowPromptDialog(false);
+    setAdjustments([]);
+    setPendingAdjust(null);
     load();
   }, [load]);
+
+  // 读取这场会议之前保存的对话调整记录（重启应用后仍在）。
+  useEffect(() => {
+    let cancelled = false;
+    listAdjustments(directory)
+      .then((rows) => {
+        if (!cancelled) setAdjustments(rows);
+      })
+      .catch(() => {
+        if (!cancelled) setAdjustments([]);
+      });
+    return () => {
+      cancelled = true;
+    };
+  }, [directory, session.historyVersion]);
+
+  // 新消息进来时滚到对话区底部。
+  useEffect(() => {
+    const element = adjustScrollRef.current;
+    if (element) element.scrollTop = element.scrollHeight;
+  }, [adjustments.length, pendingAdjust]);
 
   // 任务在后台完成（用户可能切走过再回来）→ 重新读一次磁盘，
   // 否则页面还停着旧纪要。`historyVersion` 也会在别的会议完成时变，重读很便宜。
@@ -158,16 +204,96 @@ export default function MeetingDetailView({
     await session.retranscribeMeeting(directory, detail.title);
   }
 
-  async function summarize() {
+  /** 点「生成纪要 / 重新生成」：先让用户看一眼/改一改本次提示词。 */
+  function summarize() {
     if (!detail) return;
     setError("");
     setHint("");
-    await session.summarizeMeeting(directory, detail.title);
+    setShowPromptDialog(true);
   }
 
-  /** 中断正在跑的转写 / 纪要。 */
+  async function generateWithPrompt(promptOverride: string | null) {
+    if (!detail) return;
+    setShowPromptDialog(false);
+    await session.summarizeMeeting(
+      directory,
+      detail.title,
+      references,
+      notes,
+      promptOverride,
+    );
+  }
+
+  /** 选参考文档：md / txt / docx 等能快速提取正文的文本类文件。 */
+  async function pickReferences() {
+    const selected = await open({
+      multiple: true,
+      directory: false,
+      filters: [
+        {
+          name: "参考文档",
+          extensions: [
+            "md",
+            "markdown",
+            "txt",
+            "docx",
+            "csv",
+            "tsv",
+            "json",
+            "log",
+            "yaml",
+            "yml",
+          ],
+        },
+      ],
+    });
+    if (!selected) return;
+    const list = Array.isArray(selected) ? selected : [selected];
+    setReferences((previous) => Array.from(new Set([...previous, ...list])));
+  }
+
+  function removeReference(path: string) {
+    setReferences((previous) => previous.filter((item) => item !== path));
+  }
+
+  function referenceName(path: string): string {
+    return path.split(/[\/]/).filter(Boolean).pop() ?? path;
+  }
+
+  function addPastedNote() {
+    const text = pasteDraft.trim();
+    if (!text) return;
+    setNotes((previous) => [...previous, text]);
+    setPasteDraft("");
+    setPasting(false);
+  }
+
+  function removePastedNote(index: number) {
+    setNotes((previous) => previous.filter((_, i) => i !== index));
+  }
+
+  /** 把这一轮调整要求发给大模型，以上一份纪要为基础修订。 */
+  async function sendAdjustment() {
+    const instruction = adjustDraft.trim();
+    if (!instruction || !detail || taskBusy || pendingAdjust) return;
+    setError("");
+    setHint("");
+    setPendingAdjust(instruction);
+    setAdjustDraft("");
+    const ok = await session.refineMeeting(directory, instruction, references, notes);
+    setPendingAdjust(null);
+    if (ok) {
+      const rows = await listAdjustments(directory).catch(() => null);
+      if (rows) setAdjustments(rows);
+    } else {
+      // 失败 / 被中断时把文字放回去，方便改一改再发。
+      setAdjustDraft(instruction);
+    }
+  }
+
+  /** 中断这场会议正在跑的任务（只取消它，不影响别的会议）。 */
   async function cancelRunning() {
-    await session.cancelDetailTask();
+    if (activeTask) await session.cancelTask(activeTask.id);
   }
 
   async function copyTranscript() {
@@ -238,9 +364,9 @@ export default function MeetingDetailView({
 
   // 转写和生成纪要都是「要等很久、又给不出百分比」的动作，必须在界面上说得足够显眼 ——
   // 之前只在 tab 后面挂一行小字，用户会以为卡死了。这里给它一个盖住内容区的遮罩。
-  /** 这场会议正在跑的任务；别的会议在跑时这里为 null，但按钮同样要禁用。 */
-  const activeTask = session.detailTask?.directory === directory ? session.detailTask : null;
-  const taskBusy = session.detailTask != null;
+  /** 这场会议正在跑的任务（转写或纪要）；别的会议并行跑着不影响这里。 */
+  const activeTask = session.tasks.find((task) => task.directory === directory) ?? null;
+  const taskBusy = activeTask != null;
 
   const running = activeTask
     ? activeTask.kind === "transcribe"
@@ -253,7 +379,10 @@ export default function MeetingDetailView({
           percent: null as number | null,
         }
       : {
-          title: "正在生成会议纪要",
+          title:
+            activeTask.progress?.stage === "按要求调整中"
+              ? "正在按要求调整纪要"
+              : "正在生成会议纪要",
           detail: activeTask.progress
             ? `${activeTask.progress.stage}${
                 activeTask.progress.total > 1
@@ -464,7 +593,6 @@ export default function MeetingDetailView({
               <button
                 onClick={retranscribe}
                 disabled={taskBusy}
-                title={taskBusy && activeTask?.kind !== "transcribe" ? "另一场会议的任务正在执行" : undefined}
                 className="flex items-center gap-1.5 rounded-lg bg-indigo-600 px-3 py-1.5 text-xs font-medium text-white transition-colors hover:bg-indigo-700 disabled:cursor-not-allowed disabled:bg-slate-300"
               >
                 {activeTask?.kind === "transcribe" && <Spinner />}
@@ -493,6 +621,92 @@ export default function MeetingDetailView({
             )}
           </div>
         </div>
+
+        {tab === "summary" && (
+          <div className="mt-3 rounded-lg border border-slate-200 bg-slate-50 px-3 py-2 text-xs">
+            <div className="flex flex-wrap items-center gap-2">
+              <span className="text-slate-500">会议背景资料（可选）</span>
+              {references.map((path) => (
+                <span
+                  key={path}
+                  title={path}
+                  className="flex max-w-[14rem] items-center gap-1 rounded-md bg-white px-2 py-0.5 text-[11px] text-slate-600 shadow-sm ring-1 ring-slate-200"
+                >
+                  <span className="truncate">{referenceName(path)}</span>
+                  <button
+                    onClick={() => removeReference(path)}
+                    aria-label="移除参考文档"
+                    className="shrink-0 text-slate-400 hover:text-red-500"
+                  >
+                    ×
+                  </button>
+                </span>
+              ))}
+              {notes.map((note, index) => (
+                <span
+                  key={"note-" + index}
+                  title={note}
+                  className="flex max-w-[14rem] items-center gap-1 rounded-md bg-white px-2 py-0.5 text-[11px] text-slate-600 shadow-sm ring-1 ring-slate-200"
+                >
+                  <span className="truncate">粘贴内容 {index + 1}</span>
+                  <button
+                    onClick={() => removePastedNote(index)}
+                    aria-label="移除粘贴内容"
+                    className="shrink-0 text-slate-400 hover:text-red-500"
+                  >
+                    ×
+                  </button>
+                </span>
+              ))}
+              <button
+                onClick={pickReferences}
+                className="rounded-md border border-dashed border-slate-300 px-2 py-0.5 text-[11px] text-indigo-600 transition-colors hover:border-indigo-300 hover:bg-indigo-50"
+              >
+                + 添加 md / txt / docx
+              </button>
+              <button
+                onClick={() => setPasting((value) => !value)}
+                className="rounded-md border border-dashed border-slate-300 px-2 py-0.5 text-[11px] text-indigo-600 transition-colors hover:border-indigo-300 hover:bg-indigo-50"
+              >
+                {pasting ? "收起粘贴框" : "+ 粘贴内容"}
+              </button>
+              {(references.length > 0 || notes.length > 0) && (
+                <span className="text-[11px] text-slate-400">
+                  生成纪要时一并交给大模型，作为本次会议的主题与背景资料
+                </span>
+              )}
+            </div>
+            {pasting && (
+              <div className="mt-2 rounded-lg border border-slate-200 bg-white p-2">
+                <textarea
+                  value={pasteDraft}
+                  onChange={(event) => setPasteDraft(event.target.value)}
+                  rows={5}
+                  placeholder="直接粘贴本次会议的主题、议程、背景资料或相关文字…"
+                  className="w-full resize-y rounded-md border border-slate-200 p-2 text-xs leading-relaxed text-slate-700 outline-none focus:border-indigo-400"
+                />
+                <div className="mt-2 flex justify-end gap-2">
+                  <button
+                    onClick={() => {
+                      setPasting(false);
+                      setPasteDraft("");
+                    }}
+                    className="rounded-md border border-slate-200 px-3 py-1 text-[11px] text-slate-500 transition-colors hover:bg-slate-50"
+                  >
+                    取消
+                  </button>
+                  <button
+                    onClick={addPastedNote}
+                    disabled={!pasteDraft.trim()}
+                    className="rounded-md bg-indigo-600 px-3 py-1 text-[11px] font-medium text-white transition-colors hover:bg-indigo-700 disabled:cursor-not-allowed disabled:bg-slate-300"
+                  >
+                    添加
+                  </button>
+                </div>
+              </div>
+            )}
+          </div>
+        )}
       </div>
 
       {error && (
@@ -531,7 +745,96 @@ export default function MeetingDetailView({
               />
             )
           ) : detail.summary_markdown.trim() ? (
-            <div className="mx-auto max-w-3xl">
+            <div className="mx-auto max-w-3xl space-y-4">
+              <div className="rounded-xl border border-slate-200 bg-white p-3">
+                <button
+                  type="button"
+                  onClick={() => setAdjustOpen((value) => !value)}
+                  className="flex w-full items-center justify-between gap-2 text-left"
+                >
+                  <span className="flex items-center gap-2 text-xs font-medium text-slate-600">
+                    对话调整纪要
+                    {adjustments.length > 0 && (
+                      <span className="rounded bg-indigo-50 px-1.5 py-0.5 text-[10px] font-normal text-indigo-600">
+                        已有 {adjustments.length} 轮
+                      </span>
+                    )}
+                  </span>
+                  <span className="shrink-0 text-[11px] text-indigo-600">
+                    {adjustOpen ? "收起" : "展开调整"}
+                  </span>
+                </button>
+                {!adjustOpen && (
+                  <p className="mt-1 text-[11px] text-slate-400">
+                    需要调整时展开，通过提示词让大模型修改当前纪要（不会从零重新生成）
+                  </p>
+                )}
+                {adjustOpen && (
+                  <div className="mt-3">
+                    <p className="mb-2 text-[11px] text-slate-400">
+                      不会从零重新生成，只按你的要求改；例如「内容太多了，再总结一下」「重点跑偏了，应该突出…」
+                    </p>
+                    {(adjustments.length > 0 || pendingAdjust) && (
+                      <div
+                        ref={adjustScrollRef}
+                        className="mb-3 max-h-60 space-y-2 overflow-y-auto pr-1"
+                      >
+                        {adjustments.map((entry, index) => (
+                          <div key={entry.created_at + index} className="space-y-1">
+                            <div className="flex justify-end">
+                              <div className="max-w-[85%] rounded-xl bg-indigo-50 px-3 py-2 text-xs text-indigo-700">
+                                <span className="whitespace-pre-wrap">{entry.instruction}</span>
+                              </div>
+                            </div>
+                            <div className="flex justify-start">
+                              <div className="max-w-[85%] rounded-xl bg-slate-50 px-3 py-1.5 text-[11px] text-slate-500">
+                                已按要求调整纪要（旧版本保留在「历史版本」里）
+                              </div>
+                            </div>
+                          </div>
+                        ))}
+                        {pendingAdjust && (
+                          <div className="flex justify-end">
+                            <div className="max-w-[85%] rounded-xl bg-indigo-50 px-3 py-2 text-xs text-indigo-700">
+                              <span className="whitespace-pre-wrap">{pendingAdjust}</span>
+                              <span className="ml-2 shrink-0 text-[10px] text-indigo-500/80">
+                                调整中…
+                              </span>
+                            </div>
+                          </div>
+                        )}
+                      </div>
+                    )}
+                    <div className="flex gap-2">
+                      <textarea
+                        value={adjustDraft}
+                        onChange={(event) => setAdjustDraft(event.target.value)}
+                        onKeyDown={(event) => {
+                          if (
+                            event.key === "Enter" &&
+                            !event.shiftKey &&
+                            !event.nativeEvent.isComposing
+                          ) {
+                            event.preventDefault();
+                            void sendAdjustment();
+                          }
+                        }}
+                        rows={2}
+                        placeholder="告诉大模型怎么调整这份纪要…（Enter 发送，Shift+Enter 换行）"
+                        className="min-h-[44px] flex-1 resize-y rounded-lg border border-slate-200 p-2 text-xs leading-relaxed text-slate-700 outline-none focus:border-indigo-400"
+                      />
+                      <button
+                        onClick={() => void sendAdjustment()}
+                        disabled={!adjustDraft.trim() || taskBusy || pendingAdjust != null}
+                        className="shrink-0 self-end rounded-lg bg-indigo-600 px-4 py-2 text-xs font-medium text-white transition-colors hover:bg-indigo-700 disabled:cursor-not-allowed disabled:bg-slate-300"
+                      >
+                        {taskBusy ? "调整中…" : "发送"}
+                      </button>
+                    </div>
+                  </div>
+                )}
+              </div>
+
               <pre className="selectable whitespace-pre-wrap rounded-xl border border-slate-200 bg-white p-5 text-sm leading-relaxed text-slate-700">
                 {detail.summary_markdown}
               </pre>
@@ -557,6 +860,16 @@ export default function MeetingDetailView({
             onChanged={async () => {
               await load();
             }}
+          />
+        )}
+
+        {showPromptDialog && (
+          <SummaryPromptDialog
+            actionLabel={
+              detail.summary_markdown.trim() ? "重新生成" : "生成纪要"
+            }
+            onCancel={() => setShowPromptDialog(false)}
+            onConfirm={generateWithPrompt}
           />
         )}
 

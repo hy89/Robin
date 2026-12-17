@@ -1,5 +1,6 @@
 import { invoke } from "@tauri-apps/api/core";
 import type {
+  AdjustmentEntry,
   AppConfig,
   AppPaths,
   AsrInfo,
@@ -31,8 +32,9 @@ export const revealLogFolder = () => invoke<void>("reveal_log_folder");
 /** 直接打开当前这个日志文件（出错弹窗上挂的就是它）。 */
 export const openLogFile = () => invoke<void>("open_log_file");
 
-/** 中断当前正在跑的转写 / 纪要。幂等。 */
-export const cancelJob = () => invoke<void>("cancel_job");
+/** 中断指定任务；不传 id 时中断所有任务。幂等。 */
+export const cancelJob = (id?: number) =>
+  invoke<void>("cancel_job", { id: id ?? null });
 
 /** 当前 ASR 运行信息（设置页自检用）。 */
 export const asrInfo = () => invoke<AsrInfo>("asr_info");
@@ -75,15 +77,60 @@ export const importAudio = (audioPath: string, options?: TranscribeOptions) =>
   });
 
 /** 生成会议纪要（调设置里配的 OpenAI 兼容端点），返回 Markdown。 */
-export const generateSummary = (directory: string, manual = false) =>
-  invoke<string>("generate_summary", { directory, manual });
+/**
+ * `references` 是可选参考文档路径（md / txt / docx 等），`notes` 是直接粘贴的文字；
+ * 后端提取正文后作为本次会议的主题 / 背景资料随转写一起交给大模型。
+ */
+export const generateSummary = (
+  directory: string,
+  manual = false,
+  references?: string[],
+  notes?: string[],
+  promptOverride?: string | null,
+) =>
+  invoke<string>("generate_summary", {
+    directory,
+    manual,
+    references: references && references.length > 0 ? references : null,
+    notes: notes && notes.length > 0 ? notes : null,
+    promptOverride:
+      promptOverride && promptOverride.trim() ? promptOverride : null,
+  });
 
 /** 详情页手动发起纪要生成（任务会登记到侧栏）。 */
-export const summarizeMeeting = (directory: string, manual = true) =>
-  generateSummary(directory, manual);
+export const summarizeMeeting = (
+  directory: string,
+  manual = true,
+  references?: string[],
+  notes?: string[],
+  promptOverride?: string | null,
+) => generateSummary(directory, manual, references, notes, promptOverride);
 
-/** 当前是否有详情页发起的后台任务在跑；窗口重载后用它恢复任务条。 */
-export const jobState = () => invoke<JobSnapshot | null>("job_state");
+/**
+ * 对话调整当前纪要：按 instruction 修订上一份纪要并返回新的 Markdown。
+ * 旧版本会被归档到历史版本；references / notes 是会议背景资料（可选）。
+ */
+export const refineSummary = (
+  directory: string,
+  instruction: string,
+  manual = true,
+  references?: string[],
+  notes?: string[],
+) =>
+  invoke<string>("refine_summary", {
+    directory,
+    instruction,
+    manual,
+    references: references && references.length > 0 ? references : null,
+    notes: notes && notes.length > 0 ? notes : null,
+  });
+
+/** 当前所有后台任务；窗口重载后用它恢复任务条。 */
+export const jobState = () => invoke<JobSnapshot[]>("job_state");
+
+/** 某场会议的「对话调整纪要」历史记录（重启应用后仍在）。 */
+export const listAdjustments = (directory: string) =>
+  invoke<AdjustmentEntry[]>("list_adjustments", { directory });
 
 /** 列出可选的麦克风与扬声器设备。 */
 export const listAudioDevices = () =>

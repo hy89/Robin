@@ -1,11 +1,11 @@
-//! 后台任务登记：同一时间只允许一个「重新转写 / 生成纪要」。
+//! 后台任务登记：转写 / 纪要可以并行跑，各自有独立的取消令牌。
 //!
-//! 为什么需要它：
+//! 最早这里同一时间只允许一个任务，因为 `cancel.rs` 是全局单例。现在录音处理
+//! 放到了后台：上一场还在转写 / 生成纪要时，用户可以接着录下一场，所以改成
+//! 多任务表：每个任务一条记录 + 自己的 `cancel::Token`，`cancel_job(id)` 只取消
+//! 指定的那一条。
 //!
-//! - 详情页把任务状态放在组件里，切页就丢了。任务本身是后端在跑，前端需要
-//!   一个**进程内**的权威记录，才能在切回来 / 窗口重载时把任务条恢复出来；
-//! - `cancel.rs` 是全局单例（一个取消标记 + 一个子进程 PID）。两个任务并行会
-//!   互相清标记、互相杀进程，所以必须在入口挡住第二个。
+//! 仍然挡同一会议目录上的第二个任务（同一份 transcript / summary 不能两边写）。
 //!
 //! `Guard` 用 `Drop` 清登记：任何提前 return、报错、甚至 panic 都不会留下
 //! 「任务还在跑」的幽灵状态。
@@ -14,6 +14,7 @@ use std::sync::{Mutex, OnceLock};
 
 use serde::Serialize;
 
+use crate::cancel::Token;
 use crate::history;
 
 /// 任务种类。序列化成 `"transcribe"` / `"summary"`，前端按它决定文案。
@@ -44,6 +45,7 @@ impl Kind {
 /// 前端需要的任务快照。`job_state` 命令直接返回它。
 #[derive(Debug, Clone, Serialize)]
 pub struct Info {
+    pub id: u64,
     pub kind: Kind,
     /// 会议目录（绝对路径）。
     pub directory: String,
@@ -51,19 +53,19 @@ pub struct Info {
     pub title: String,
     /// Unix 秒。前端用它算「已运行 N 秒」。
     pub started_at: i64,
+    /// 是否由详情页手动发起（流水线是 false）。
+    pub manual: bool,
 }
 
-/// `(自增 id, 任务快照, 是否由详情页手动发起)`。
-///
-/// 录音 / 导入流水线也会走这两个命令，但它们有自己的进度 UI（`session.phase`），
-/// 不能同时再在侧栏冒出一条任务条 —— 所以只有 `manual = true` 才对外发事件、
-/// 才会被 `current_manual()` 看到。占位与互斥对两种来源一视同仁。
-type Slot = Option<(u64, Info, bool)>;
+struct Entry {
+    info: Info,
+    cancel: Token,
+}
 
-static ACTIVE: OnceLock<Mutex<Slot>> = OnceLock::new();
+static ACTIVE: OnceLock<Mutex<Vec<Entry>>> = OnceLock::new();
 
-fn slot() -> &'static Mutex<Slot> {
-    ACTIVE.get_or_init(|| Mutex::new(None))
+fn registry() -> &'static Mutex<Vec<Entry>> {
+    ACTIVE.get_or_init(|| Mutex::new(Vec::new()))
 }
 
 fn next_id() -> u64 {
@@ -72,35 +74,26 @@ fn next_id() -> u64 {
     COUNTER.fetch_add(1, Ordering::Relaxed)
 }
 
-/// 正在跑的任务；`None` 表示空闲。
-pub fn current() -> Option<Info> {
-    slot()
+/// 当前所有在跑的任务；空表示空闲。
+pub fn current_all() -> Vec<Info> {
+    registry()
         .lock()
-        .ok()
-        .and_then(|guard| guard.as_ref().map(|(_, info, _)| info.clone()))
+        .map(|guard| guard.iter().map(|entry| entry.info.clone()).collect())
+        .unwrap_or_default()
 }
 
-/// 只关心「详情页手动发起」的任务 —— 侧栏任务条与 `job_state` 用它。
-pub fn current_manual() -> Option<Info> {
-    slot()
-        .lock()
-        .ok()
-        .and_then(|guard| {
-            guard
-                .as_ref()
-                .filter(|(_, _, manual)| *manual)
-                .map(|(_, info, _)| info.clone())
-        })
-}
-
-/// 登记一个新任务。已有任务在跑时返回一句可以直接给用户看的话。
+/// 登记一个新任务。同一会议目录已有任务在跑时返回一句可以直接给用户看的话。
 pub fn begin(kind: Kind, dir: &std::path::Path, manual: bool) -> Result<Guard, String> {
-    let mut guard = slot().lock().map_err(|_| "任务状态被占用，请重启应用".to_string())?;
-    if let Some((_, running, _)) = guard.as_ref() {
+    let mut guard = registry()
+        .lock()
+        .map_err(|_| "任务状态被占用，请重启应用".to_string())?;
+
+    let directory = dir.to_string_lossy().to_string();
+    if let Some(running) = guard.iter().find(|entry| entry.info.directory == directory) {
         return Err(format!(
             "正在为「{}」{}，请等它结束再试",
-            running.title,
-            running.kind.action()
+            running.info.title,
+            running.info.kind.action()
         ));
     }
 
@@ -116,45 +109,89 @@ pub fn begin(kind: Kind, dir: &std::path::Path, manual: bool) -> Result<Guard, S
         });
 
     let info = Info {
+        id: next_id(),
         kind,
-        directory: dir.to_string_lossy().to_string(),
+        directory,
         title,
         started_at: chrono::Utc::now().timestamp(),
+        manual,
     };
-    let id = next_id();
-    *guard = Some((id, info, manual));
-    Ok(Guard { id })
+    let cancel = Token::new();
+    guard.push(Entry {
+        info: info.clone(),
+        cancel: cancel.clone(),
+    });
+    Ok(Guard { id: info.id, cancel })
+}
+
+/// 取消指定任务；返回是否找到该任务。
+pub fn cancel(id: u64) -> bool {
+    let token = registry()
+        .lock()
+        .ok()
+        .and_then(|guard| {
+            guard
+                .iter()
+                .find(|entry| entry.info.id == id)
+                .map(|entry| entry.cancel.clone())
+        });
+    if let Some(token) = token {
+        token.request();
+        true
+    } else {
+        false
+    }
+}
+
+/// 取消所有正在跑的任务（兼容旧的无参数调用）。
+pub fn cancel_all() {
+    let tokens: Vec<Token> = registry()
+        .lock()
+        .map(|guard| guard.iter().map(|entry| entry.cancel.clone()).collect())
+        .unwrap_or_default();
+    for token in tokens {
+        token.request();
+    }
 }
 
 /// 任务结束（成功 / 失败 / 中断都算）时清登记。离开作用域自动执行。
 #[derive(Debug)]
 pub struct Guard {
     id: u64,
+    cancel: Token,
 }
 
 impl Guard {
     pub fn info(&self) -> Option<Info> {
-        slot()
+        registry()
             .lock()
             .ok()
             .and_then(|guard| {
                 guard
-                    .as_ref()
-                    .filter(|(id, _, _)| *id == self.id)
-                    .map(|(_, info, _)| info.clone())
+                    .iter()
+                    .find(|entry| entry.info.id == self.id)
+                    .map(|entry| entry.info.clone())
             })
     }
 
-    /// 手动发起的任务才需要发事件、才该出现在侧栏。
+    pub fn cancel_token(&self) -> Token {
+        self.cancel.clone()
+    }
+
+    pub fn is_cancelled(&self) -> bool {
+        self.cancel.is_cancelled()
+    }
+
+    /// 手动发起的任务才在结束时弹「处理完成」提示（流水线由前端在整条跑完后弹）。
     pub fn is_manual(&self) -> bool {
-        slot()
+        registry()
             .lock()
             .ok()
             .and_then(|guard| {
                 guard
-                    .as_ref()
-                    .filter(|(id, _, _)| *id == self.id)
-                    .map(|(_, _, manual)| *manual)
+                    .iter()
+                    .find(|entry| entry.info.id == self.id)
+                    .map(|entry| entry.info.manual)
             })
             .unwrap_or(false)
     }
@@ -162,11 +199,8 @@ impl Guard {
 
 impl Drop for Guard {
     fn drop(&mut self) {
-        if let Ok(mut guard) = slot().lock() {
-            // 只清自己那条：万一实现出错让两个 Guard 同时存在，不要互相误删。
-            if guard.as_ref().is_some_and(|(id, _, _)| *id == self.id) {
-                *guard = None;
-            }
+        if let Ok(mut guard) = registry().lock() {
+            guard.retain(|entry| entry.info.id != self.id);
         }
     }
 }
@@ -187,28 +221,60 @@ mod tests {
     #[test]
     fn begin_falls_back_to_directory_name() {
         let _guard = serial();
-        assert!(current().is_none());
+        assert!(current_all().is_empty());
         let dir = PathBuf::from(r"C:\Meetings\2026-10-22 09-00");
         let job = begin(Kind::Transcribe, &dir, true).unwrap();
         let info = job.info().unwrap();
         assert_eq!(info.title, "2026-10-22 09-00");
         assert_eq!(info.kind, Kind::Transcribe);
+        assert!(info.manual);
         drop(job);
-        assert!(current().is_none());
+        assert!(current_all().is_empty());
     }
 
-    /// 第二个任务被挡住，且错误信息里带第一场的标题。
+    /// 同一个会议目录上的第二个任务被挡住，且错误信息里带第一场的标题。
     #[test]
-    fn a_second_job_is_rejected_until_the_first_finishes() {
+    fn a_second_job_on_the_same_directory_is_rejected() {
         let _guard = serial();
         let dir = PathBuf::from(r"C:\Meetings\A");
         let first = begin(Kind::Summary, &dir, true).unwrap();
         let error = begin(Kind::Transcribe, &dir, true).unwrap_err();
         assert!(error.contains("生成纪要"), "实际：{error}");
         drop(first);
-        // 第一场结束后可以开始新任务
         let second = begin(Kind::Transcribe, &dir, true).unwrap();
         drop(second);
-        assert!(current().is_none());
+        assert!(current_all().is_empty());
+    }
+
+    /// 不同会议目录可以并行跑：上一场还在处理时能录下一场。
+    #[test]
+    fn jobs_on_different_directories_run_in_parallel() {
+        let _guard = serial();
+        let a = PathBuf::from(r"C:\Meetings\A");
+        let b = PathBuf::from(r"C:\Meetings\B");
+        let first = begin(Kind::Transcribe, &a, true).unwrap();
+        let second = begin(Kind::Transcribe, &b, false).unwrap();
+        assert_ne!(first.info().unwrap().id, second.info().unwrap().id);
+        assert_eq!(current_all().len(), 2);
+        drop(first);
+        assert_eq!(current_all().len(), 1);
+        drop(second);
+        assert!(current_all().is_empty());
+    }
+
+    /// 取消指定任务只影响它自己。
+    #[test]
+    fn cancelling_one_job_leaves_the_other_alone() {
+        let _guard = serial();
+        let a = PathBuf::from(r"C:\Meetings\A");
+        let b = PathBuf::from(r"C:\Meetings\B");
+        let first = begin(Kind::Summary, &a, true).unwrap();
+        let second = begin(Kind::Transcribe, &b, true).unwrap();
+        assert!(cancel(first.info().unwrap().id));
+        assert!(first.is_cancelled());
+        assert!(!second.is_cancelled());
+        assert!(!cancel(u64::MAX));
+        drop(first);
+        drop(second);
     }
 }

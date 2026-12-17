@@ -120,6 +120,7 @@ impl SummaryClient {
     pub async fn generate_with_progress<F>(
         &self,
         transcript: &str,
+        reference: &str,
         on_progress: F,
     ) -> Result<String>
     where
@@ -135,12 +136,13 @@ impl SummaryClient {
         }
 
         logging::info(format!(
-            "生成纪要：转写 {} 字符 → {} 块（并发 {} / 间隔 {}ms / 提示词 {} 字符）",
+            "生成纪要：转写 {} 字符 → {} 块（并发 {} / 间隔 {}ms / 提示词 {} 字符 / 参考文档 {} 字符）",
             transcript.chars().count(),
             chunks.len(),
             self.config.summary_concurrency,
             self.config.summary_interval_ms,
             effective_prompt(&self.config).chars().count(),
+            reference.chars().count(),
         ));
 
         // 文案不超过一块：单次生成。
@@ -152,7 +154,7 @@ impl SummaryClient {
             });
             return self
                 .finalize(
-                    single_pass_prompt(effective_prompt(&self.config), &chunks[0]),
+                    single_pass_prompt(effective_prompt(&self.config), &chunks[0], reference),
                     transcript.chars().count(),
                     "单次",
                 )
@@ -241,7 +243,7 @@ impl SummaryClient {
         let label = format!("map-reduce {total} 块");
         let mut markdown = self
             .finalize(
-                reduce_prompt(effective_prompt(&self.config), &extracts),
+                reduce_prompt(effective_prompt(&self.config), &extracts, reference),
                 transcript.chars().count(),
                 &label,
             )
@@ -381,6 +383,44 @@ impl SummaryClient {
         }
         logging::info(format!(
             "生成纪要完成（{label}）：{:.1}s，{} 字符",
+            started.elapsed().as_secs_f64(),
+            markdown.chars().count()
+        ));
+        Ok(markdown)
+    }
+
+    /// 按用户的对话要求修订当前纪要（不是从零重新生成）。
+    ///
+    /// 上下文 = 当前纪要 + 转写原文 + 可选会议背景资料，只按用户要求改动；
+    /// 返回修订后的完整 Markdown，由调用方落盘（旧版本照常归档）。
+    pub async fn refine(
+        &self,
+        current_summary: &str,
+        transcript: &str,
+        reference: &str,
+        instruction: &str,
+        history: &[crate::adjustments::Turn],
+    ) -> Result<String> {
+        if self.config.api_key.trim().is_empty() {
+            return Err(anyhow!("请先在设置中填写大模型 API Key"));
+        }
+        let prompt = refine_prompt(instruction, current_summary, transcript, reference, history);
+        let max_tokens = self.config.summary_max_tokens.max(MIN_MAX_TOKENS);
+        logging::info(format!(
+            "调整纪要：要求 {} 字符，当前纪要 {} 字符，转写 {} 字符，背景资料 {} 字符",
+            instruction.chars().count(),
+            current_summary.chars().count(),
+            transcript.chars().count(),
+            reference.chars().count(),
+        ));
+        let started = Instant::now();
+        let markdown = complete(&self.client, &self.config, prompt, max_tokens).await?;
+        let markdown = markdown.trim().to_string();
+        if markdown.is_empty() {
+            return Err(anyhow!("模型返回了空内容"));
+        }
+        logging::info(format!(
+            "调整纪要完成：{:.1}s，{} 字符",
             started.elapsed().as_secs_f64(),
             markdown.chars().count()
         ));
@@ -775,8 +815,25 @@ fn effective_prompt(config: &AppConfig) -> &str {
 /// 文案较短、单次生成纪要的提示词：用户提示词 + 转写正文。
 ///
 /// 措辞刻意中立（「转写内容」而不是「会议转写内容」）—— 音频完全可能不是会议。
-fn single_pass_prompt(instruction: &str, chunk: &str) -> String {
-    format!("{instruction}\n\n转写内容：\n{chunk}")
+fn single_pass_prompt(instruction: &str, chunk: &str, reference: &str) -> String {
+    format!(
+        "{instruction}{}\n\n转写内容：\n{chunk}",
+        reference_block(reference)
+    )
+}
+
+/// 参考文档块：只在用户提供了文档时出现。
+///
+/// 明确限定用途：只用来校正转写里的同音字 / 专有名词写法与理解背景，
+/// 不能拿参考文档里的内容当转写事实写进纪要（否则模型会编出没说过的话）。
+fn reference_block(reference: &str) -> String {
+    let trimmed = reference.trim();
+    if trimmed.is_empty() {
+        return String::new();
+    }
+    format!(
+        "\n\n参考背景资料（以下是本次会议要讨论的主题、背景或相关材料，由用户提供）：\n{trimmed}\n\n整理纪要时请结合这些背景资料理解会议内容，并优先采用资料中的准确用词（人名、产品名、术语、缩写等）来书写，自然修正转写中的同音字或错别字；但不要从参考背景资料中补充转写里没有提到的事实、结论或待办。"
+    )
 }
 
 /// 分块时每块提取要点的提示词。
@@ -903,14 +960,88 @@ fn merge_prompt(group: &[String]) -> String {
 }
 
 /// 汇总生成最终纪要的提示词：用户提示词 + 各片段要点。
-fn reduce_prompt(instruction: &str, extracts: &[String]) -> String {
+fn reduce_prompt(instruction: &str, extracts: &[String], reference: &str) -> String {
     let joined = extracts
         .iter()
         .enumerate()
         .map(|(index, extract)| format!("【片段 {}】\n{}", index + 1, extract))
         .collect::<Vec<_>>()
         .join("\n\n");
-    format!("{instruction}\n\n各片段关键信息：\n{joined}")
+    format!(
+        "{instruction}{}\n\n各片段关键信息：\n{joined}",
+        reference_block(reference)
+    )
+}
+
+/// 对话调整纪要时附带的转写长度上限，避免把长录音的全文再次塞进上下文。
+const REFINE_TRANSCRIPT_CHARS: usize = 24_000;
+/// 历史调整对话最多带多少字符（从最近一轮往前取，超出省略更早的）。
+const REFINE_HISTORY_CHARS: usize = 8_000;
+
+/// 对话调整纪要的提示词。
+///
+/// 与「重新生成」不同：以当前纪要为基础，只按用户这一轮的修改意见调整，
+/// 其余部分尽量保持原样；转写原文与背景资料作为事实依据，防止越改越偏。
+fn refine_prompt(
+    instruction: &str,
+    current_summary: &str,
+    transcript: &str,
+    reference: &str,
+    history: &[crate::adjustments::Turn],
+) -> String {
+    let transcript = truncate_chars(transcript.trim(), REFINE_TRANSCRIPT_CHARS);
+    let reference = reference_block(reference);
+    let conversation = conversation_block(history);
+    format!(
+        "你是一名专业的中文会议纪要助理。用户已经有一份会议纪要，并提出了修改要求。\
+请按用户要求修订这份纪要。\n\n\
+要求：\n\
+1. 只按用户的修改要求调整（例如压缩篇幅、纠正侧重点、增删内容），没有要求改动的部分尽量保持原样。\n\
+2. 以转写原文与参考背景资料为准，不要编造原文没有提到的信息。\n\
+3. 保持 Markdown 格式；用户明确要求换格式时按用户要求。\n\
+4. 直接输出修订后的完整纪要正文，不要输出解释、前言或差异说明。\n\
+5. 结合之前的调整对话理解上下文，但以「当前的会议纪要」为最新版本继续修订。{reference}{conversation}\n\n\
+用户的修改要求：\n{instruction}\n\n\
+当前的会议纪要：\n{current_summary}\n\n\
+转写原文：\n{transcript}"
+    )
+}
+
+/// 把之前的调整对话拼成上下文（只保留最近几轮，避免撑爆上下文）。
+fn conversation_block(history: &[crate::adjustments::Turn]) -> String {
+    if history.is_empty() {
+        return String::new();
+    }
+    let mut picked: Vec<String> = Vec::new();
+    let mut used = 0usize;
+    for turn in history.iter().rev() {
+        let instruction = truncate_chars(turn.instruction.trim(), 600);
+        let summary = truncate_chars(turn.summary.trim(), 1600);
+        let entry = format!("用户：{instruction}\n助手：{summary}");
+        let len = entry.chars().count() + 2;
+        if used + len > REFINE_HISTORY_CHARS && !picked.is_empty() {
+            break;
+        }
+        used += len;
+        picked.push(entry);
+    }
+    picked.reverse();
+    let mut out = String::from("\n\n之前的调整对话（供参考，保持上下文一致；当前纪要已是最新结果）：\n");
+    if picked.len() < history.len() {
+        out.push_str("（更早的对话已省略）\n");
+    }
+    out.push_str(&picked.join("\n\n"));
+    out
+}
+
+fn truncate_chars(text: &str, limit: usize) -> String {
+    if text.chars().count() <= limit {
+        text.to_string()
+    } else {
+        let mut out: String = text.chars().take(limit).collect();
+        out.push_str("\n…（内容过长，已截断）");
+        out
+    }
 }
 
 #[cfg(test)]
@@ -974,18 +1105,70 @@ mod tests {
     #[test]
     fn the_final_prompts_carry_the_instruction_then_the_body() {
         // 短文案：提示词 + 转写正文
-        let single = single_pass_prompt("只要三条要点。", "大家好，开始会议");
+        let single = single_pass_prompt("只要三条要点。", "大家好，开始会议", "");
         assert!(single.starts_with("只要三条要点。"));
         assert!(single.contains("转写内容：\n大家好，开始会议"));
+        assert!(!single.contains("参考背景资料"));
 
         // 长文案：提示词 + 各片段要点
         let reduce = reduce_prompt(
             "只要三条要点。",
             &["要点一".to_string(), "要点二".to_string()],
+            "",
         );
         assert!(reduce.starts_with("只要三条要点。"));
         assert!(reduce.contains("【片段 1】\n要点一"));
         assert!(reduce.contains("【片段 2】\n要点二"));
+    }
+
+    #[test]
+    fn reference_documents_are_carried_into_final_prompts() {
+        let reference = "【文档：主题.md】\n本次会议主题：知更鸟 Robin 发布";
+        let single = single_pass_prompt("只要三条要点。", "我们在做知更鸟", reference);
+        assert!(single.contains("参考背景资料"));
+        assert!(single.contains("本次会议主题：知更鸟 Robin 发布"));
+        assert!(single.contains("转写内容：\n我们在做知更鸟"));
+        let reduce = reduce_prompt("只要三条要点。", &["要点一".to_string()], reference);
+        assert!(reduce.contains("本次会议主题：知更鸟 Robin 发布"));
+    }
+
+    #[test]
+    fn refine_prompt_carries_instruction_current_summary_and_transcript() {
+        let prompt = refine_prompt(
+            "内容太多了，再总结一下",
+            "## 会议结论\n旧纪要",
+            "这是原始转写",
+            "【文档：主题.md】\n会议主题",
+            &[],
+        );
+        assert!(prompt.contains("用户的修改要求：\n内容太多了，再总结一下"));
+        assert!(prompt.contains("当前的会议纪要：\n## 会议结论\n旧纪要"));
+        assert!(prompt.contains("转写原文：\n这是原始转写"));
+        assert!(prompt.contains("参考背景资料"));
+        assert!(!prompt.contains("之前的调整对话（供参考"));
+    }
+
+    #[test]
+    fn refine_prompt_carries_previous_adjustment_turns_as_context() {
+        let history = vec![crate::adjustments::Turn {
+            instruction: "先压缩一下".into(),
+            summary: "## 第一版精简纪要".into(),
+            created_at: "2026-11-03 10:00:00".into(),
+        }];
+        let prompt = refine_prompt("把待办加回来", "## 当前版", "转写", "", &history);
+        assert!(prompt.contains("之前的调整对话"));
+        assert!(prompt.contains("用户：先压缩一下"));
+        assert!(prompt.contains("助手：## 第一版精简纪要"));
+    }
+
+    #[test]
+    fn refine_prompt_truncates_overlong_transcript() {
+        let long_transcript = "字".repeat(REFINE_TRANSCRIPT_CHARS + 100);
+        let cut = truncate_chars(&long_transcript, 100);
+        assert!(cut.contains("已截断"));
+        assert!(cut.chars().count() < long_transcript.chars().count());
+        let prompt = refine_prompt("简短一点", "旧纪要", &long_transcript, "", &[]);
+        assert!(prompt.contains("已截断"));
     }
 
     /// 「接口地址」被填成完整端点时不能再拼一次 —— 否则 404。

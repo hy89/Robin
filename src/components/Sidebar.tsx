@@ -2,7 +2,7 @@ import { useEffect, useState } from "react";
 import type { View } from "../App";
 import { listMeetings } from "../lib/api";
 import { formatDuration, formatMeetingTime, formatSeconds } from "../lib/format";
-import { useSession, type JobPhase } from "../lib/session";
+import { useSession } from "../lib/session";
 import type { MeetingSummary } from "../lib/types";
 
 interface Props {
@@ -14,177 +14,123 @@ interface Props {
   onSelectMeeting: (directory: string) => void;
 }
 
-const PHASE_LABEL: Record<Exclude<JobPhase, "idle">, string> = {
-  recording: "录音中",
-  paused: "已暂停",
-  saving: "保存录音中",
-  transcribing: "转写中",
-  summarizing: "生成纪要中",
-  done: "转写完成",
-  cancelled: "已中断",
-  error: "出错了",
-};
-
-/** 侧栏任务状态条：切页后依然能看到任务进度。 */
-function JobStatus({ onOpenMeeting }: { onOpenMeeting: (directory: string) => void }) {
+/** 录音状态条（录音中 / 已暂停 / 保存中）：点击回到「录音与转写」页。 */
+function RecordingStatus({ onOpenRecord }: { onOpenRecord: () => void }) {
   const session = useSession();
-  if (session.phase === "idle") return null;
+  const { phase } = session;
+  if (phase !== "recording" && phase !== "paused" && phase !== "saving") return null;
 
-  const isLive = session.phase === "recording" || session.phase === "paused";
-  const isError = session.phase === "error";
-  const isDone = session.phase === "done";
-  const isCancelled = session.phase === "cancelled";
-  const directory = session.meetingDirectory;
+  const isLive = phase === "recording" || phase === "paused";
+  const label =
+    phase === "saving" ? "保存录音中" : phase === "paused" ? "已暂停" : "录音中";
+  const tone =
+    phase === "paused"
+      ? { box: "bg-amber-50", text: "text-amber-700" }
+      : { box: "bg-indigo-50", text: "text-indigo-700" };
 
-  const tone = isError
-    ? { box: "bg-red-50", text: "text-red-700" }
-    : isDone
-      ? { box: "bg-emerald-50", text: "text-emerald-700" }
-      : isCancelled
-        ? { box: "bg-amber-50", text: "text-amber-700" }
-        : { box: "bg-indigo-50", text: "text-indigo-700" };
-
-  const content = (
-    <>
-      <div className="flex items-center gap-2">
-        {isLive ? (
+  return (
+    <div className="mx-2 mb-2">
+      <button
+        onClick={onOpenRecord}
+        className={`w-full rounded-lg px-3 py-2 text-left transition-opacity hover:opacity-80 ${tone.box}`}
+      >
+        <div className="flex items-center gap-2">
           <span
             className={`h-2 w-2 shrink-0 rounded-full ${
-              session.phase === "paused"
-                ? "bg-amber-500"
-                : "animate-pulse bg-red-500"
+              isLive
+                ? phase === "paused"
+                  ? "bg-amber-500"
+                  : "animate-pulse bg-red-500"
+                : "animate-pulse bg-indigo-500"
             }`}
           />
-        ) : isDone ? (
-          <svg
-            width="14"
-            height="14"
-            viewBox="0 0 24 24"
-            fill="none"
-            stroke="currentColor"
-            strokeWidth="2.6"
-            strokeLinecap="round"
-            strokeLinejoin="round"
-            className="shrink-0 text-emerald-600"
-          >
-            <path d="m5 13 4 4L19 7" />
-          </svg>
-        ) : isError ? (
-          <span className="h-2 w-2 shrink-0 rounded-full bg-red-500" />
-        ) : isCancelled ? (
-          <svg
-            width="14"
-            height="14"
-            viewBox="0 0 24 24"
-            fill="none"
-            stroke="currentColor"
-            strokeWidth="2.4"
-            strokeLinecap="round"
-            strokeLinejoin="round"
-            className="shrink-0 text-amber-600"
-          >
-            <path d="M7 7h10v10H7z" />
-          </svg>
-        ) : (
-          <span className="h-3 w-3 shrink-0 animate-spin rounded-full border-2 border-indigo-200 border-t-indigo-600" />
-        )}
-        <span className={`truncate text-xs ${tone.text}`}>
-          {PHASE_LABEL[session.phase]}
+          <span className={`truncate text-xs ${tone.text}`}>{label}</span>
+          {isLive && (
+            <span className="ml-auto shrink-0 font-mono text-xs text-indigo-600">
+              {formatDuration(session.durationSecs)}
+            </span>
+          )}
+        </div>
+        <span className="mt-0.5 block text-[11px] text-indigo-600/80">
+          点击返回录音页
         </span>
-        {isLive && (
-          <span className="ml-auto shrink-0 font-mono text-xs text-indigo-600">
-            {formatDuration(session.durationSecs)}
-          </span>
-        )}
-      </div>
-      {(isDone || isCancelled) && (
-        <span
-          className={`mt-0.5 block text-[11px] ${
-            isCancelled ? "text-amber-600/80" : "text-emerald-600/80"
-          }`}
-        >
-          {isDone && session.totalSecs != null
-            ? `耗时 ${formatSeconds(session.totalSecs)} · `
-            : ""}
-          {directory ? "点击查看结果" : "已完成"}
-        </span>
-      )}
-    </>
+      </button>
+    </div>
   );
-
-  const className = `w-full rounded-lg px-3 py-2 text-left ${tone.box}`;
-  if ((isDone || isCancelled) && directory) {
-    return (
-      <div className="mx-2 mb-2">
-        <button
-          onClick={() => onOpenMeeting(directory)}
-          className={`${className} transition-opacity hover:opacity-80`}
-        >
-          {content}
-        </button>
-      </div>
-    );
-  }
-  return <div className={`mx-2 mb-2 rounded-lg px-3 py-2 ${tone.box}`}>{content}</div>;
 }
 
 /**
- * 详情页发起的任务（重新转写 / 生成纪要）。
- *
- * 和 `JobStatus` 分开：那个只反映「录音 → 转写 → 纪要」流水线，任务状态在
- * Session 的 `phase` 里；这个是用户从会议详情页手动点出来的，任务本身还在后端跑。
- * 切到设置或录音页时，这是唯一能看见它、并且能回到那场会议的入口。
+ * 所有在跑的后台任务（录音流水线的转写 / 纪要，以及详情页手动发起的任务）。
+ * 每一行都可点击，直接跳到对应的会议详情页。
  */
-function DetailJobStatus({ onOpenMeeting }: { onOpenMeeting: (directory: string) => void }) {
+function ActiveTasks({
+  onOpenMeeting,
+}: {
+  onOpenMeeting: (directory: string) => void;
+}) {
   const session = useSession();
-  const task = session.detailTask;
-  const finished = session.finishedTask;
+  const tasks = session.tasks;
   const [now, setNow] = useState(() => Date.now());
 
-  // 只为了让「已运行 N 秒」往前走；任务结束就停掉，不空转。
+  // 只为了让「已运行 N 秒」往前走；没有任务时不空转。
   useEffect(() => {
-    if (!task) return;
+    if (tasks.length === 0) return;
     setNow(Date.now());
     const timer = window.setInterval(() => setNow(Date.now()), 1000);
     return () => window.clearInterval(timer);
-  }, [task]);
+  }, [tasks.length]);
 
-  if (task) {
-    const elapsed = Math.max(0, Math.floor((now - task.startedAt) / 1000));
-    const action =
-      task.kind === "summary"
-        ? "生成纪要中"
-        : task.stage === "diarize"
-          ? "区分说话人中"
-          : "重新转写中";
-    const progress =
-      task.progress && task.progress.total > 1
-        ? ` · ${task.progress.current}/${task.progress.total}`
-        : "";
-    return (
-      <div className="mx-2 mb-2">
-        <button
-          onClick={() => onOpenMeeting(task.directory)}
-          className="w-full rounded-lg bg-indigo-50 px-3 py-2 text-left transition-opacity hover:opacity-80"
-        >
-          <div className="flex items-center gap-2">
-            <span className="h-3 w-3 shrink-0 animate-spin rounded-full border-2 border-indigo-200 border-t-indigo-600" />
-            <span className="truncate text-xs text-indigo-700">
-              {action} · {task.title}
-            </span>
-            <span className="ml-auto shrink-0 font-mono text-xs text-indigo-600">
-              {formatDuration(elapsed)}
-              {progress}
-            </span>
+  if (tasks.length === 0) return null;
+
+  return (
+    <>
+      {tasks.map((task) => {
+        const elapsed = Math.max(0, Math.floor((now - task.startedAt) / 1000));
+        const action =
+          task.kind === "summary"
+            ? "生成纪要中"
+            : task.stage === "diarize"
+              ? "区分说话人中"
+              : "转写中";
+        const progress =
+          task.progress && task.progress.total > 1
+            ? ` · ${task.progress.current}/${task.progress.total}`
+            : "";
+        return (
+          <div key={task.id} className="mx-2 mb-2">
+            <button
+              onClick={() => onOpenMeeting(task.directory)}
+              className="w-full rounded-lg bg-indigo-50 px-3 py-2 text-left transition-opacity hover:opacity-80"
+            >
+              <div className="flex items-center gap-2">
+                <span className="h-3 w-3 shrink-0 animate-spin rounded-full border-2 border-indigo-200 border-t-indigo-600" />
+                <span className="truncate text-xs text-indigo-700">
+                  {action} · {task.title}
+                </span>
+                <span className="ml-auto shrink-0 font-mono text-xs text-indigo-600">
+                  {formatDuration(elapsed)}
+                  {progress}
+                </span>
+              </div>
+              <span className="mt-0.5 block text-[11px] text-indigo-600/80">
+                点击回到这场会议
+              </span>
+            </button>
           </div>
-          <span className="mt-0.5 block text-[11px] text-indigo-600/80">
-            点击回到这场会议
-          </span>
-        </button>
-      </div>
-    );
-  }
+        );
+      })}
+    </>
+  );
+}
 
+/** 刚结束的后台任务：侧栏留几秒，点击查看结果。 */
+function FinishedJobStatus({
+  onOpenMeeting,
+}: {
+  onOpenMeeting: (directory: string) => void;
+}) {
+  const session = useSession();
+  const finished = session.finishedTask;
   if (!finished) return null;
 
   const failed = !finished.cancelled && Boolean(finished.error);
@@ -418,8 +364,9 @@ export default function Sidebar({
 
       <MeetingList selected={selectedMeeting} onSelect={onSelectMeeting} />
 
-      <JobStatus onOpenMeeting={onSelectMeeting} />
-      <DetailJobStatus onOpenMeeting={onSelectMeeting} />
+      <ActiveTasks onOpenMeeting={onSelectMeeting} />
+      <RecordingStatus onOpenRecord={onNewRecording} />
+      <FinishedJobStatus onOpenMeeting={onSelectMeeting} />
 
       <div className="border-t border-slate-200 p-2">
         <button

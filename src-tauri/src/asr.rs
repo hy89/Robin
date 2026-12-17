@@ -127,6 +127,8 @@ pub struct AsrRunner {
     pub diarize: Option<crate::diarize::Options>,
     /// 阶段回调：ASR 完成后通知上层「要开始分离了」，界面好换文案。
     pub on_stage: Option<std::sync::Arc<dyn Fn(&str) + Send + Sync>>,
+    /// 这个任务自己的取消令牌（多任务并行时互不影响）。
+    pub cancel: crate::cancel::Token,
 }
 
 impl AsrRunner {
@@ -148,7 +150,7 @@ impl AsrRunner {
         for (start, end) in &bounds {
             // 用户按了「停止」就立刻收工。进程内解码没有子进程可杀，
             // 所以取消粒度是一段（约 0.1 秒），比原来杀进程还快。
-            if crate::cancel::is_cancelled() {
+            if self.cancel.is_cancelled() {
                 bail!(crate::cancel::CANCELLED_MESSAGE);
             }
             let from = (*start * rate as f64) as usize;
@@ -179,7 +181,7 @@ impl AsrRunner {
 
         // 说话人分离：失败只记日志，不推翻已经成功的转写。
         if let Some(options) = &self.diarize {
-            if crate::cancel::is_cancelled() {
+            if self.cancel.is_cancelled() {
                 bail!(crate::cancel::CANCELLED_MESSAGE);
             }
             if let Some(on_stage) = &self.on_stage {
@@ -268,12 +270,12 @@ impl AsrRunner {
             .stderr(Stdio::piped())
             .spawn()
             .context("启动 VAD 失败")?;
-        crate::cancel::register_child(child.id());
+        self.cancel.register_child(child.id());
         let output = child.wait_with_output();
-        crate::cancel::clear_child();
+        self.cancel.clear_child();
         let output = output.context("等待 VAD 进程失败")?;
 
-        if crate::cancel::is_cancelled() {
+        if self.cancel.is_cancelled() {
             bail!(crate::cancel::CANCELLED_MESSAGE);
         }
         if !output.status.success() {
